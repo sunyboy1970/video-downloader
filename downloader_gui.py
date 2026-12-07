@@ -1,0 +1,1381 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+阿加莎的视频下载器 —— 基于 yt-dlp 的图形界面
+
+设计要点（按用户偏好）：
+  * 粘贴 URL 自动开始解析，不点按钮
+  * 只下载这一个视频，绝不展开频道/播放列表
+  * 自动带简体中文字幕（zh-Hans），内嵌 + 外挂 .srt
+  * 错误信息在行内黄色区域显示，不弹模态窗
+  * 下载列表用 ttk.Treeview，双击行右侧预览
+"""
+import os
+import sys
+import re
+import json
+import queue
+import shutil
+import threading
+import subprocess
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+
+# ---------- 平台适配（Windows / macOS） ----------
+# 这份代码同时支持 Windows 源码运行、macOS 源码运行，以及
+# PyInstaller 打出来的 macOS .app（此时 sys.frozen 为 True）。
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+FROZEN = bool(getattr(sys, "frozen", False))
+
+# 资源目录：源码运行时是脚本所在目录；打包后是 PyInstaller 的 _MEIPASS
+SCRIPT_DIR = Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", SCRIPT_DIR))
+
+
+def app_data_dir():
+    """配置放用户可写目录：.app 包内部是只读的（而且改了会破坏签名）。"""
+    if IS_MAC:
+        base = Path.home() / "Library" / "Application Support" / "VideoDownloader"
+    elif IS_WIN:
+        # 老版本 Windows 把 config.json 放在程序目录，源码模式继续保持兼容
+        base = SCRIPT_DIR if not FROZEN else (
+            Path(os.environ.get("APPDATA", str(Path.home()))) / "VideoDownloader")
+    else:
+        base = Path.home() / ".config" / "VideoDownloader"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        base = Path.home() / ".video-downloader"
+        base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+# ---------- 让工具自带 yt_dlp（不依赖外部环境） ----------
+_VENDOR = RES_DIR / "vendor"
+if _VENDOR.is_dir():
+    sys.path.insert(0, str(_VENDOR))
+
+# ---------- 配置 ----------
+APP_TITLE = "视频下载器 · YouTube / B站 · yt-dlp"
+HERE = SCRIPT_DIR
+CONFIG_FILE = app_data_dir() / "config.json"
+
+# 字体：macOS 上没有微软雅黑，用苹方；等宽字体同样分平台
+UI_FONT = "PingFang SC" if IS_MAC else "Microsoft YaHei UI"
+MONO_FONT = "Menlo" if IS_MAC else "Consolas"
+
+DEFAULT_CONFIG = {
+    # 留空 = 自动查找（.app 内置 bin/、PATH、/opt/homebrew/bin、/usr/local/bin）
+    "ffmpeg_dir": "",
+    "download_dir": str(Path.home() / "Downloads" / "视频"),
+    # macOS 常见 Clash/ClashX 用 7890；Windows 常见 v2rayN 用 10808
+    "proxy": "127.0.0.1:7890" if IS_MAC else "127.0.0.1:10808",
+    "quality": "1080",
+    "subs": True,
+    "embed_subs": True,
+    "use_proxy": True,
+    "cookies_file": "",
+    # B 站：国内直连更快、也更少风控；账号相关（1080P+/大会员/字幕）用独立 cookies
+    "use_proxy_bilibili": False,
+    "cookies_file_bili": "",
+}
+
+# ---------- 工具函数 ----------
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        if CONFIG_FILE.exists():
+            cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def ffmpeg_names():
+    return ["ffmpeg.exe"] if IS_WIN else ["ffmpeg"]
+
+
+def find_ffmpeg(cfg):
+    """返回包含 ffmpeg 的目录；找不到返回 None。
+
+    顺序：设置里的目录 → 程序自带 bin/ → PATH → 各平台常见安装位置。
+    macOS 打包后 ffmpeg 就在 .app 的 Resources/bin 里（RES_DIR/bin）。
+    """
+    cands = []
+    if cfg.get("ffmpeg_dir"):
+        base = Path(os.path.expanduser(cfg["ffmpeg_dir"]))
+        for n in ffmpeg_names():
+            cands.append(base / n)
+    for d in (RES_DIR / "bin", RES_DIR, SCRIPT_DIR / "bin", SCRIPT_DIR):
+        for n in ffmpeg_names():
+            cands.append(d / n)
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        if p.strip():
+            for n in ffmpeg_names():
+                cands.append(Path(p) / n)
+    extra = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] if IS_MAC else []
+    for d in extra:
+        for n in ffmpeg_names():
+            cands.append(Path(d) / n)
+    for c in cands:
+        try:
+            if c.is_file():
+                return str(c.parent)
+        except OSError:
+            continue
+    return None
+
+
+def find_aria2c():
+    """aria2c 是可选的加速器；macOS 上同样支持（brew install aria2）。"""
+    for d in (RES_DIR / "bin", SCRIPT_DIR / "bin", RES_DIR, SCRIPT_DIR):
+        for n in (["aria2c.exe"] if IS_WIN else ["aria2c"]):
+            f = d / n
+            if f.is_file():
+                return f
+    w = shutil.which("aria2c")
+    return Path(w) if w else None
+
+
+def find_ytdlp():
+    """返回 (可执行命令列表, 说明)。"""
+    if FROZEN:
+        # .app 里没有独立的 python 解释器，用自身的 --ytdlp 入口跑 yt-dlp CLI
+        return [sys.executable, "--ytdlp"], "内置 yt-dlp"
+    exe = RES_DIR / ("yt-dlp.exe" if IS_WIN else "yt-dlp")
+    if exe.is_file() and exe.stat().st_size > 1_000_000:
+        return [str(exe)], "内置 exe"
+    return [sys.executable, "-m", "yt_dlp"], "Python 模块"
+
+
+def popen_kwargs():
+    """子进程参数：Windows 隐藏黑窗；macOS 单独进程组（便于连同 ffmpeg 一起停掉）。"""
+    if IS_WIN:
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {"start_new_session": True}
+
+
+def open_path(target):
+    """用系统默认程序打开文件/文件夹。"""
+    t = str(target)
+    if IS_WIN:
+        os.startfile(t)  # type: ignore[attr-defined]
+    else:
+        subprocess.Popen(["open", t])
+
+
+def reveal_path(target):
+    """在系统文件管理器里定位文件：Windows 选中，macOS Finder 高亮。"""
+    t = os.path.normpath(str(target))
+    if IS_WIN:
+        subprocess.Popen(["explorer", "/select,", t])
+    else:
+        subprocess.Popen(["open", "-R", t])
+
+
+def site(url):
+    """'youtube' | 'bilibili' | 'other' —— 决定代理、cookies、字幕、播放器参数。"""
+    u = (url or "").lower()
+    if any(h in u for h in ("bilibili.com", "b23.tv", "acg.tv")):
+        return "bilibili"
+    if any(h in u for h in ("youtube.com", "youtu.be", "youtube-nocookie.com")):
+        return "youtube"
+    return "other"
+
+
+def parse_video_id(url):
+    """YouTube 取 11 位视频 ID；B 站取 BV 号 / av 号；取不到返回 None。"""
+    u = url or ""
+    if site(u) == "bilibili":
+        m = re.search(r"(BV[0-9A-Za-z]{10})", u) or re.search(r"/video/av(\d+)", u, re.I)
+        if m:
+            return m.group(1) if m.group(1).lower().startswith("bv") else "av" + m.group(1)
+        return None
+    m = re.search(r"(?:v=|/shorts/|youtu\.be/|/embed/|/live/|/v/)([A-Za-z0-9_-]+)", u)
+    return m.group(1) if m else None
+
+
+def check_url_problem(url):
+    """返回 (问题说明, 级别)；没问题返回 (None, None)。"""
+    u = url or ""
+    if site(u) == "bilibili":
+        if parse_video_id(u) is None and "b23.tv" not in u:
+            return ("没找到 B 站视频号。请复制具体视频页的链接"
+                    "（形如 bilibili.com/video/BV1xxxxxxxxx），而不是首页或搜索页。", "err")
+        return (None, None)
+    vid = parse_video_id(u)
+    if vid is not None and len(vid) != 11:
+        return (f"链接不完整：视频 ID 应该是 11 位，你的是 {len(vid)} 位（{vid}）。\n"
+                f"请回浏览器地址栏重新复制完整链接。", "err")
+    if site(u) == "youtube":
+        if vid is None:
+            return ("没找到视频 ID。请确认复制的是具体视频的链接"
+                    "（形如 watch?v=xxxxxxxxxxx），而不是首页或搜索结果页。", "err")
+    return (None, None)
+
+
+def pid_ok(url):
+    """粗略识别是否为单个视频链接（而非频道/播放列表）。"""
+    if not url or not url.strip():
+        return False
+    u = url.strip()
+    if not re.match(r"^https?://", u):
+        return False
+    return True
+
+
+def is_playlist_like(url):
+    u = (url or "").lower()
+    if site(u) == "bilibili":
+        # 合集 / 收藏夹 / UP 主空间：本工具只下单个视频，明确拒绝并给提示
+        if any(k in u for k in ("/medialist/", "/favlist", "/space/", "/series/", "collectiondetail")):
+            return True
+        return False
+    if "/playlist" in u or "/@" in u or "/channel/" in u or "/user/" in u or "/c/" in u:
+        return True
+    if "list=" in u and "watch?v=" not in u:
+        return True
+    return False
+
+
+def subprocess_env():
+    """给 yt-dlp 子进程准备环境变量（源码模式下让它能找到 vendor 里的包）。"""
+    env = os.environ.copy()
+    if not FROZEN and _VENDOR.is_dir():
+        old = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(_VENDOR) + (os.pathsep + old if old else "")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+# ---------- 主窗口 ----------
+class App(tk.Tk):
+    def __init__(self):
+        enable_dpi_awareness()
+        super().__init__()
+        self.cfg = load_config()
+        self.title(APP_TITLE)
+        # 按系统 DPI 缩放窗口尺寸（125% 屏上不至于显得过小）
+        if IS_MAC:
+            # macOS 的 Tk 已按点（point）渲染，再乘 Windows 式比例会让窗口过大
+            self.dpi_scale = 1.0
+        else:
+            try:
+                self.dpi_scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
+            except tk.TclError:
+                self.dpi_scale = 1.0
+        # 窗口尺寸：夹到屏幕上并居中，四条边都要能被鼠标抓到（否则横向看着「拖不动」）
+        try:
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        except tk.TclError:
+            sw, sh = 1280, 800
+        w = min(int(1120 * self.dpi_scale), max(900, sw - 120))
+        h = min(int(760 * self.dpi_scale), max(600, sh - 160))
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.minsize(900, 560)
+        self.resizable(True, True)
+
+        self.ytdlp_cmd, self.ytdlp_desc = find_ytdlp()
+        self.ffmpeg_dir = find_ffmpeg(self.cfg)
+        self.current_info = None
+        self.downloading = False
+        self.rows = {}          # iid -> dict
+        self._after_id = None
+        self._ui_queue = queue.Queue()   # 工作线程 → 主线程 的 UI 更新
+
+        self._build_ui()
+        self._check_env()
+        self._pump_queue()
+
+    def _pump_queue(self):
+        """主线程轮询队列，所有 UI 修改只在主线程执行。"""
+        try:
+            while True:
+                fn = self._ui_queue.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        self.after(80, self._pump_queue)
+
+    def post(self, fn):
+        """线程安全：把 UI 更新排进队列。"""
+        self._ui_queue.put(fn)
+
+    # ---- 环境自检 ----
+    def _check_env(self):
+        msgs = []
+        if not self.ffmpeg_dir:
+            tip = ("可运行 brew install ffmpeg，或在设置里指定 ffmpeg 目录"
+                   if IS_MAC else "请在设置中指定目录")
+            msgs.append(f"未找到 ffmpeg —— 将无法合并高清音视频，{tip}")
+            self.status_var.set("⚠ 缺少 ffmpeg")
+        if not msgs:
+            self.status_var.set(f"就绪 · ffmpeg: {self.ffmpeg_dir}")
+
+    # ---- UI ----
+    def _build_ui(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("aqua" if IS_MAC else "vista")
+        except tk.TclError:
+            pass
+        style.configure("Treeview", rowheight=26)
+
+        # 顶部：URL 输入 + 工具按钮（一行）
+        top = ttk.Frame(self, padding=(10, 8, 10, 4))
+        top.pack(fill="x")
+
+        # 按钮先 pack（side=right），输入框最后 fill=x 占剩余 —— 否则按钮会被挤出窗口
+        ttk.Button(top, text="设置", width=6, command=self.open_settings).pack(side="right", padx=(4, 0))
+        self.btn_go = ttk.Button(top, text="解析", width=6, command=self.resolve)
+        self.btn_go.pack(side="right", padx=(4, 0))
+        self.btn_paste = ttk.Button(top, text="粘贴", width=6, command=self.paste_and_go)
+        self.btn_paste.pack(side="right")
+
+        ttk.Label(top, text="链接").pack(side="left")
+        self.url_var = tk.StringVar()
+        self.url_entry = ttk.Entry(top, textvariable=self.url_var, font=(MONO_FONT, 10))
+        self.url_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        self.url_entry.bind("<Return>", lambda e: self.resolve())
+        self.url_var.trace_add("write", self._on_url_change)
+
+        # 提示条：黄色行内错误区（不弹模态）
+        self.banner = tk.Label(self, text="", anchor="w", justify="left",
+                               bg="#FFF4CE", fg="#7A4F00", font=(UI_FONT, 9),
+                               padx=8, pady=4, wraplength=int(1020 * self.dpi_scale))
+        # 初始隐藏
+
+        # 中部：左右分栏（用固定宽右栏，不用 PanedWindow —— 后者的权重会把分隔条位置改回去，
+        # 导致右侧面板被挤出窗口）
+        mid = ttk.Frame(self)
+        self.mid = mid
+
+        # 右：下载队列（宽度随窗口走，先 pack 占位）
+        right = ttk.Frame(mid, width=int(360 * self.dpi_scale))
+        right.pack(side="right", fill="y", padx=(8, 0))
+        right.pack_propagate(False)
+        self.right_frame = right
+
+        qf = ttk.LabelFrame(right, text="下载队列", padding=4)
+        qf.pack(fill="both", expand=True)
+
+        qcols = ("title", "progress", "status")
+        self.queue = ttk.Treeview(qf, columns=qcols, show="headings", height=8)
+        for c, w, t in zip(qcols, (150, 55, 115), ("标题", "进度", "状态")):
+            self.queue.heading(c, text=t)
+            self.queue.column(c, width=w, minwidth=40,
+                              anchor="w" if c == "title" else "center")
+        qvs = ttk.Scrollbar(qf, orient="vertical", command=self.queue.yview)
+        self.queue.configure(yscrollcommand=qvs.set)
+        self.queue.pack(side="left", fill="both", expand=True)
+        qvs.pack(side="right", fill="y")
+        self.queue.bind("<Double-1>", self.on_queue_double)
+
+        # 左：信息/格式（占剩余全部宽度）
+        left = ttk.Frame(mid)
+        left.pack(side="left", fill="both", expand=True)
+
+        info_box = ttk.LabelFrame(left, text="视频信息", padding=8)
+        info_box.pack(fill="x")
+
+        # 封面：用固定像素的 Frame 容器（Label 的 width/height 在纯文字时是字符/行数单位，
+        # 直接在 Label 上设像素尺寸会把整块布局撑爆）
+        thumb_wrap = tk.Frame(info_box, width=int(200 * self.dpi_scale),
+                              height=int(112 * self.dpi_scale), bg="#F0F0F0",
+                              highlightthickness=1, highlightbackground="#CCCCCC")
+        thumb_wrap.pack(side="left", padx=(0, 10))
+        thumb_wrap.pack_propagate(False)   # 保持 200x112，不被内容撑开
+        self.thumb = tk.Label(thumb_wrap, text="", bg="#F0F0F0")
+        self.thumb.pack(fill="both", expand=True)
+        self._thumb_img = None   # 保持引用，防止被 GC
+
+        meta = ttk.Frame(info_box)
+        meta.pack(side="left", fill="both", expand=True)
+        self.title_var = tk.StringVar(value="—")
+        self.uploader_var = tk.StringVar(value="")
+        self.dur_var = tk.StringVar(value="")
+
+        self.title_lbl = ttk.Label(meta, textvariable=self.title_var,
+                                   font=(UI_FONT, 11, "bold"),
+                                   wraplength=int(430 * self.dpi_scale), justify="left")
+        self.title_lbl.pack(anchor="w")
+        self.uploader_lbl = ttk.Label(meta, textvariable=self.uploader_var, foreground="#666",
+                                      wraplength=int(430 * self.dpi_scale), justify="left")
+        self.uploader_lbl.pack(anchor="w", pady=(6, 0))
+        ttk.Label(meta, textvariable=self.dur_var, foreground="#666").pack(anchor="w")
+
+        # 标题宽度跟随信息区实际宽度，避免换行后又被裁掉
+        def _resize_meta(e=None):
+            wpx = meta.winfo_width()
+            if wpx > 120:
+                self.title_lbl.configure(wraplength=wpx - 8)
+                self.uploader_lbl.configure(wraplength=wpx - 8)
+        meta.bind("<Configure>", _resize_meta)
+
+        # 格式/清晰度
+        fmt = ttk.Frame(left, padding=(0, 8, 0, 0))
+        fmt.pack(fill="x")
+        ttk.Label(fmt, text="清晰度").pack(side="left")
+        self.quality_var = tk.StringVar(value=self.cfg.get("quality", "1080"))
+        q = ttk.Combobox(fmt, textvariable=self.quality_var, width=10, state="readonly",
+                         values=["最佳", "2160", "1440", "1080", "720", "480", "360"])
+        q.pack(side="left", padx=(6, 14))
+        q.bind("<<ComboboxSelected>>", lambda e: self._save_quick())
+
+        self.subs_var = tk.BooleanVar(value=self.cfg.get("subs", True))
+        ttk.Checkbutton(fmt, text="简体中文字幕", variable=self.subs_var,
+                        command=self._save_quick).pack(side="left", padx=(0, 10))
+        self.embed_var = tk.BooleanVar(value=self.cfg.get("embed_subs", True))
+        ttk.Checkbutton(fmt, text="内嵌到视频", variable=self.embed_var,
+                        command=self._save_quick).pack(side="left")
+
+        # 输出目录
+        out = ttk.Frame(left, padding=(0, 8, 0, 0))
+        out.pack(fill="x")
+        ttk.Label(out, text="保存到").pack(side="left")
+        self.dir_var = tk.StringVar(value=self.cfg.get("download_dir", ""))
+        ttk.Entry(out, textvariable=self.dir_var).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(out, text="…", width=3, command=self.pick_dir).pack(side="left")
+
+        # 格式表
+        ft = ttk.LabelFrame(left, text="可用格式（双击可单下该格式）", padding=4)
+        ft.pack(fill="both", expand=True, pady=(8, 0))
+        cols = ("id", "ext", "res", "fps", "vcodec", "size")
+        self.fmt_tree = ttk.Treeview(ft, columns=cols, show="headings", height=6)
+        for c, w, t in zip(cols, (70, 60, 90, 60, 110, 90),
+                           ("ID", "容器", "分辨率", "帧率", "编码", "大小")):
+            self.fmt_tree.heading(c, text=t)
+            self.fmt_tree.column(c, width=w, anchor="center")
+        vs = ttk.Scrollbar(ft, orient="vertical", command=self.fmt_tree.yview)
+        self.fmt_tree.configure(yscrollcommand=vs.set)
+        self.fmt_tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+
+        # 底部：主操作 + 进度（side="bottom" 先占位，避免被上方 expand 控件挤出窗口）
+        bottom = ttk.Frame(self, padding=(10, 4, 10, 8))
+        bottom.pack(side="bottom", fill="x")
+
+        self.btn_download = ttk.Button(bottom, text="下载这个视频", command=self.download,
+                                       width=16, state="disabled")
+        self.btn_download.pack(side="left")
+
+        self.btn_cancel = ttk.Button(bottom, text="停止", width=6, command=self.cancel,
+                                     state="disabled")
+        self.btn_cancel.pack(side="left", padx=(6, 8))
+
+        # 打开下载文件夹：有刚下好的文件就选中它，否则直接打开「保存到」目录
+        self.btn_open_dir = ttk.Button(bottom, text="打开文件夹", width=11,
+                                       command=self.open_download_dir)
+        self.btn_open_dir.pack(side="left", padx=(0, 12))
+
+        self.pbar = ttk.Progressbar(bottom, mode="determinate", maximum=100)
+        self.pbar.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(bottom, textvariable=self.status_var, width=34, anchor="w").pack(side="left")
+
+        # 底部输出路径（可点击打开）
+        self.path_bar = tk.Label(self, text="", anchor="w", fg="#0B5394",
+                                 font=(UI_FONT, 9), cursor="hand2", padx=10)
+        self.path_bar.pack(side="bottom", fill="x")
+        self.path_bar.bind("<Button-1>", self._open_last_file)
+        self._last_file = None
+
+        # 中部：左右分栏 —— 最后才 pack，独占剩余空间
+        self.mid.pack(fill="both", expand=True, padx=10, pady=(4, 0))
+
+        # 菜单/快捷键：macOS 用 Command+V，Windows 用 Ctrl+V
+        if IS_MAC:
+            self.bind("<Command-v>", lambda e: self.paste_and_go())
+        else:
+            self.bind("<Control-v>", lambda e: self.paste_and_go())
+        self.bind("<Configure>", self._on_resize)
+
+    def _on_resize(self, event):
+        """窗口尺寸变化时同步右栏宽度与提示条换行，避免横向缩放后留死白/文字被裁。"""
+        if event.widget is not self:
+            return
+        try:
+            w = self.winfo_width()
+            self.banner.configure(wraplength=max(240, w - 24))
+            rw = max(300, min(int(w * 0.30), 480))
+            self.right_frame.configure(width=rw)
+        except (tk.TclError, AttributeError):
+            pass
+
+    # ---- 交互 ----
+    def _on_url_change(self, *a):
+        """粘贴即自动解析：输入变化后 0.6 秒防抖。"""
+        if self._after_id:
+            self.after_cancel(self._after_id)
+        self._after_id = self.after(600, self._auto_resolve)
+
+    def _auto_resolve(self):
+        u = self.url_var.get().strip()
+        if not pid_ok(u):
+            return
+        # 只在链接看起来完整时才自动解析，避免输入过程中反复报错
+        if "youtube.com" in u or "youtu.be" in u:
+            vid = parse_video_id(u)
+            if not vid or len(vid) != 11:
+                return
+        if not self.current_info or self.current_info.get("url") != u:
+            self.resolve()
+
+    def paste_and_go(self):
+        try:
+            txt = self.clipboard_get().strip()
+        except tk.TclError:
+            self.show_banner("剪贴板是空的")
+            return
+        self.url_var.set(txt)
+        self.resolve()
+
+    def pick_dir(self):
+        d = filedialog.askdirectory(initialdir=self.dir_var.get() or str(Path.home()))
+        if d:
+            self.dir_var.set(d)
+            self.cfg["download_dir"] = d
+            save_config(self.cfg)
+
+    def _save_quick(self):
+        self.cfg["quality"] = self.quality_var.get()
+        self.cfg["subs"] = self.subs_var.get()
+        self.cfg["embed_subs"] = self.embed_var.get()
+        save_config(self.cfg)
+
+    def show_banner(self, msg, level="warn"):
+        colors = {"warn": ("#FFF4CE", "#7A4F00"), "err": ("#FDE7E9", "#A4262C"),
+                  "info": ("#E8F4FF", "#0B5394")}
+        bg, fg = colors.get(level, colors["warn"])
+        self.banner.configure(text=msg, bg=bg, fg=fg)
+        if not self.banner.winfo_ismapped():
+            self.banner.pack(fill="x", padx=10, pady=(0, 4), after=self.url_entry.master)
+
+    def clear_banner(self):
+        if self.banner.winfo_ismapped():
+            self.banner.pack_forget()
+
+    # ---- 解析 ----
+    def resolve(self):
+        url = self.url_var.get().strip()
+        if not pid_ok(url):
+            self.show_banner("请先粘贴一个视频链接（以 http:// 或 https:// 开头）")
+            return
+        if is_playlist_like(url):
+            self.show_banner("这看起来是频道/合集/收藏夹链接。本工具只下载单个视频：\n"
+                             "请打开具体视频页面，复制那一条视频的链接再解析。", "warn")
+            return
+
+        # 本地先验一遍链接，残缺链接不必打扰 yt-dlp（也避免误报成"验证身份"）
+        problem, level = check_url_problem(url)
+        if problem:
+            self.show_banner(problem, level)
+            self.status_var.set("链接有问题")
+            self.btn_download.configure(state="disabled")
+            return
+
+        self.clear_banner()
+        self.btn_download.configure(state="disabled")
+        self.status_var.set("解析中…")
+        # 每个新链接重新判断要不要 cookies（上个视频可能已把它排除）
+        self._no_cookies_for_this = False
+        # 网络慢时解析要十几秒，光靠底部小字容易被当成没反应，这里给明确提示
+        self.show_banner("正在解析视频信息…（网络慢时要等十几秒，别急）", "info")
+        threading.Thread(target=self._resolve_worker, args=(url,), daemon=True).start()
+
+    def _cookies_file_for(self, url):
+        """按站点取 cookies：YouTube 与 B 站分开配置（B 站的登录 cookies 不能给 YouTube 用）。"""
+        key = "cookies_file_bili" if site(url) == "bilibili" else "cookies_file"
+        cf = self.cfg.get(key) or ""
+        return cf if cf and os.path.isfile(cf) else ""
+
+    def _cookies_active(self, url=""):
+        return bool(self._cookies_file_for(url)) and not getattr(self, "_no_cookies_for_this", False)
+
+    def _want_proxy(self, url=""):
+        """B 站在国内直连更快、也更少风控，默认不走代理。"""
+        if site(url) == "bilibili":
+            return bool(self.cfg.get("use_proxy_bilibili", False)) and bool(self.cfg.get("proxy"))
+        return bool(self.cfg.get("use_proxy")) and bool(self.cfg.get("proxy"))
+
+    def _base_args(self, url, use_cookies=True):
+        args = list(self.ytdlp_cmd)
+        args += ["--no-warnings", "--no-playlist"]
+        if self._want_proxy(url):
+            args += ["--proxy", f"http://{self.cfg['proxy']}"]
+        if self.ffmpeg_dir:
+            args += ["--ffmpeg-location", self.ffmpeg_dir]
+        # cookies：VPN 出口 IP 被 YouTube 标记时，带上浏览器 cookies 就能过。
+        # 但也有反作用：某些视频在带账号会话时反而返回 Video unavailable
+        # （账号地区/年龄设置），实测同一视频带 cookies 失败、不带则正常，
+        # 所以失败时会自动去掉 cookies 重试一次。
+        cf = self._cookies_file_for(url)
+        if use_cookies and self._cookies_active(url):
+            args += ["--cookies", cf]
+        return args
+
+    def _resolve_worker(self, url):
+        args = self._base_args(url) + ["-J", "--no-flat-playlist", url]
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=120, env=subprocess_env())
+        except subprocess.TimeoutExpired:
+            self.post(lambda: self._resolve_fail("解析超时（120 秒）。检查代理是否可用。"))
+            return
+        except Exception as e:
+            self.post(lambda: self._resolve_fail(str(e)))
+            return
+
+        # 带 cookies 反而被拒时，去掉 cookies 再试一次。
+        # 实测案例：同一视频带 cookies 报 Video unavailable，不带则 720p 正常。
+        if (r.returncode != 0 or not r.stdout.strip()) and self._cookies_active(url):
+            err = (r.stderr or "").lower()
+            if "unavailable" in err or "private" in err:
+                self.post(lambda: self.show_banner(
+                    "带 cookies 解析失败，正在不带 cookies 重试一次…", "info"))
+                args2 = self._base_args(url, use_cookies=False) + ["-J", "--no-flat-playlist", url]
+                try:
+                    r2 = subprocess.run(args2, capture_output=True, text=True, encoding="utf-8",
+                                        errors="replace", timeout=120, env=subprocess_env())
+                    if r2.returncode == 0 and r2.stdout.strip():
+                        r = r2
+                        # 记住这个视频要避开 cookies，下载时沿用同样选择
+                        self._no_cookies_for_this = True
+                except Exception:
+                    pass
+
+        if r.returncode != 0 or not r.stdout.strip():
+            self.post(lambda: self._resolve_fail(self._pretty_error(r.stderr, url)))
+            return
+        try:
+            info = json.loads(r.stdout)
+        except json.JSONDecodeError as e:
+            self.post(lambda: self._resolve_fail(f"解析返回异常：{e}"))
+            return
+        self.post(lambda: self._resolve_ok(url, info))
+
+    def _pretty_error(self, stderr, url=""):
+        """把 yt-dlp 的原始报错翻成人话。顺序很重要：先精确的，后宽泛的。"""
+        s = stderr or ""
+        is_bili = site(url) == "bilibili"
+
+        # —— B 站专属：先判，免得被 YouTube 文案误伤 ——
+        if is_bili:
+            if "-403" in s or ("403" in s and "Forbidden" in s):
+                return ("B 站接口拒绝（-403）：视频可能要大会员、已下架，或需要登录 cookies。\n"
+                        "在「设置 → B 站 cookies」导入登录后的 cookies.txt 再试。")
+            if "大会员" in s:
+                return "这个清晰度是大会员专享，需要导入登录（大会员）账号的 B 站 cookies。"
+            if "risk" in s.lower() or "request is rejected" in s.lower():
+                return ("B 站风控拦了。先确认是直连（设置里「B 站也走代理」不勾），"
+                        "或在设置里导入 B 站 cookies。")
+            if "Requested format is not available" in s:
+                return ("B 站没给出这个清晰度（1080P+/4K 通常要登录）。\n"
+                        "把清晰度降一档，或在设置里导入 B 站 cookies。")
+            if "Unsupported URL" in s or "404" in s:
+                return "这个 B 站链接不支持或视频不存在（BV 号/av 号可能抄错）。"
+
+        # 链接本身的问题 —— 必须排在所有网络类判断之前
+        if "truncated_id" in s or "Incomplete YouTube ID" in s or "looks truncated" in s:
+            return ("链接不完整：视频 ID 少了几位。请回浏览器地址栏重新复制完整链接"
+                    "（11 位，形如 watch?v=xxxxxxxxxxx）。")
+        if "Unsupported URL" in s or "is not a valid URL" in s:
+            return "这个链接 yt-dlp 不支持，或格式不对。请确认是具体视频页面的地址。"
+
+        if "Requested format is not available" in s:
+            return ("YouTube 没给出你要的清晰度/编码（限流时常见）。\n"
+                    "程序会自动用保底格式重试；若仍失败，等几分钟再试，或把清晰度调低一档。")
+        if "Sign in to confirm" in s or "not a bot" in s:
+            return ("YouTube 判定这个 IP 可疑（不是链接问题）。\n"
+                    "① 设置里换一条代理（当前 {p}）——换 VPN 节点最容易解决；\n"
+                    "② 或在设置里导入浏览器 cookies，任何 IP 都能过。").replace("{p}", str(self.cfg.get("proxy")))
+        if "Private video" in s or "video is private" in s.lower():
+            return "这是私享视频，需要账号权限。"
+        if "members-only" in s or "Join this channel" in s:
+            return "会员专享视频，需要相应频道会员身份。"
+        if "age" in s.lower() and ("restrict" in s.lower() or "confirm your age" in s.lower()):
+            return "年龄限制视频，需要登录账号才能下载。"
+        if "HTTP Error 429" in s:
+            return "请求太频繁被限流，等几分钟再试。"
+        if "This video is unavailable" in s or "Video unavailable" in s:
+            return ("该视频不可用。常见三种原因：\n"
+                    "① 链接里的视频 ID 抄错了 —— _ 和 - 很像，0 和 O 也很像，"
+                    "建议从地址栏重新完整复制；\n"
+                    "② 账号地区限制：cookies 里的账号所在地区可能看不了这个视频，"
+                    "程序已自动尝试不带 cookies 重试；\n"
+                    "③ 视频真的被删除或设为私享。")
+        if "ProxyError" in s or ("proxy" in s.lower() and "refused" in s.lower()):
+            return f"代理连不上（{self.cfg.get('proxy')}）。请在设置里改代理端口或关闭代理。"
+        if "Unable to download webpage" in s or "timed out" in s.lower():
+            return f"网络连不上 YouTube。检查代理（当前 {self.cfg.get('proxy')}）是否在运行。"
+        if "ffmpeg" in s.lower():
+            return "ffmpeg 路径有问题，请在设置里重新指定 ffmpeg 所在目录。"
+
+        # 兜底：取最后一条 ERROR 行，原样给出，不要瞎猜
+        for line in reversed(s.splitlines()):
+            if "ERROR" in line:
+                return line.replace("ERROR:", "").strip()[:400]
+        return (s.strip().splitlines()[-1][:400] if s.strip() else "解析失败，未知原因")
+
+    def _resolve_fail(self, msg):
+        self.status_var.set("解析失败")
+        self.show_banner(msg, "err")
+        self.title_var.set("—")
+
+    def _resolve_ok(self, url, info):
+        self.current_info = {"url": url, "info": info}
+        self.title_var.set(info.get("title") or "（无标题）")
+        self.uploader_var.set("作者：" + (info.get("uploader") or "?"))
+        d = info.get("duration")
+        self.dur_var.set("时长：" + (self._fmt_dur(d) if d else "直播/未知"))
+
+        # 格式表：视频优先、按分辨率降序，音频殿后
+        for i in self.fmt_tree.get_children():
+            self.fmt_tree.delete(i)
+
+        vids, auds = [], []
+        for f in info.get("formats") or []:
+            vcodec = f.get("vcodec") or "none"
+            acodec = f.get("acodec") or "none"
+            if vcodec == "none" and acodec == "none":
+                continue
+            # 只要 DASH 分离流或可播放的合并流，跳过 storyboard
+            if f.get("ext") in ("mhtml", "jpg", "png"):
+                continue
+            (auds if vcodec == "none" else vids).append(f)
+
+        vids.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        auds.sort(key=lambda f: (f.get("abr") or f.get("tbr") or 0), reverse=True)
+
+        def fmt_size(f):
+            size = f.get("filesize") or f.get("filesize_approx")
+            return f"{size/1048576:.1f} MB" if size else "—"
+
+        for f in vids:
+            h = f.get("height")
+            res = f"{h}p" if h else (f.get("resolution") or "视频")
+            if f.get("fps") and f.get("fps") > 30:
+                res += f"{int(f['fps'])}"
+            self.fmt_tree.insert("", "end", values=(
+                f.get("format_id", ""), f.get("ext", ""), res,
+                f.get("fps") or "", (f.get("vcodec") or "")[:12], fmt_size(f)))
+        for f in auds:
+            self.fmt_tree.insert("", "end", values=(
+                f.get("format_id", ""), f.get("ext", ""), "纯音频",
+                "", (f.get("acodec") or "")[:12], fmt_size(f)))
+
+        self.btn_download.configure(state="normal")
+        self.status_var.set("解析完成")
+        self.clear_banner()
+        self._load_thumb(info, url)
+
+    def _load_thumb(self, info, url=""):
+        """后台拉取封面图（不阻塞 UI）。代理下常被截断，故容错处理。"""
+        s = site(url)
+        vid = info.get("id")
+        urls = []
+        if s == "youtube" and vid:
+            # 由大到小尝试
+            urls += [f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+                     f"https://i.ytimg.com/vi/{vid}/default.jpg"]
+        if info.get("thumbnail"):
+            u = info["thumbnail"]
+            # B 站封面常给 http，统一升成 https，免得某些网络环境被拦
+            if s == "bilibili" and u.startswith("http://"):
+                u = "https://" + u[len("http://"):]
+            urls.append(u)
+        if not urls:
+            return
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        if s == "bilibili":
+            headers["Referer"] = "https://www.bilibili.com/"   # i*.hdslb.com 会校验来源
+        proxy = f"http://{self.cfg['proxy']}" if self._want_proxy(url) else None
+
+        def work():
+            import urllib.request, http.client
+            from io import BytesIO
+            from PIL import Image, ImageFile
+            ImageFile.LOAD_TRUNCATED_IMAGES = True   # 半截图也能显示
+            handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+            opener = urllib.request.build_opener(*handlers)
+            for u in urls:
+                data = b""
+                try:
+                    req = urllib.request.Request(u, headers=headers)
+                    with opener.open(req, timeout=15) as r:
+                        data = r.read()
+                except http.client.IncompleteRead as e:
+                    data = e.partial or b""
+                except Exception:
+                    continue
+                if not data:
+                    continue
+                try:
+                    im = Image.open(BytesIO(data)).convert("RGB")
+                    im.thumbnail((int(200 * self.dpi_scale), int(112 * self.dpi_scale)))
+                    im.load()
+                    # PhotoImage 只能主线程建：工作线程里建会抛
+                    # RuntimeError: main thread is not in main loop，封面就永远空白
+                    self.post(lambda img=im: self._set_thumb_pil(img))
+                    return
+                except Exception:
+                    continue
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_thumb_pil(self, im):
+        """主线程：PIL 图 → PhotoImage。"""
+        try:
+            from PIL import ImageTk
+            photo = ImageTk.PhotoImage(im)
+        except Exception:
+            return
+        self._set_thumb(photo)
+
+    def _set_thumb(self, photo):
+        try:
+            self._thumb_img = photo
+            self.thumb.configure(image=photo, text="")
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _fmt_dur(s):
+        s = int(s)
+        h, m, sec = s // 3600, (s % 3600) // 60, s % 60
+        return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+    # ---- 下载 ----
+    def download(self):
+        if not self.current_info or self.downloading:
+            return
+        url = self.current_info["url"]
+        title = self.current_info["info"].get("title") or "video"
+
+        outdir = self.dir_var.get().strip()
+        if not outdir:
+            self.show_banner("请先选择保存目录")
+            return
+        Path(outdir).mkdir(parents=True, exist_ok=True)
+
+        iid = self.queue.insert("", "end", values=(title[:60], "0%", "准备中"))
+        self.rows[iid] = {"title": title, "path": outdir, "url": url}
+        self.queue.selection_set(iid)
+
+        self.downloading = True
+        self.btn_download.configure(state="disabled")
+        self.btn_cancel.configure(state="normal")
+        self.pbar["value"] = 0
+        self.status_var.set("下载中…")
+
+        threading.Thread(target=self._download_worker, args=(url, outdir, iid), daemon=True).start()
+
+    def _quality_format(self):
+        """返回 ( -f 参数, -S 排序参数 or None )。
+
+        分辨率优先，编码只做同一分辨率下的次级偏好：
+        用 -S "res:1440,codec:avc1" 而不是把编码写进 -f 里，因为
+        bv*[height<=1440][vcodec^=avc1] 这种写法会匹配到 1080p 的 avc1，
+        导致用户选了 1440 实际只下到 1080。
+        """
+        q = self.quality_var.get()
+        if q == "最佳":
+            # 真正的最佳，不设上限；音轨仍优先 AAC（mp4 里 opus 老播放器不认）
+            return "bv*+ba[acodec^=mp4a]/bv*+ba/b", None
+        # 音轨优先 AAC(mp4a)：最终输出是 mp4，opus 装进 mp4 很多老播放器放不了。
+        # codec:avc1 只在该分辨率内部做偏好；1440p 及以上 YouTube 没有 avc1，
+        # 此时自然退到 vp9/av01，而不是降低分辨率。
+        return "bv*+ba[acodec^=mp4a]/bv*+ba/b", f"res:{q},codec:avc1"
+
+    def _download_worker(self, url, outdir, iid):
+        # 阶段一：只下音视频主体。字幕单独走 _attach_subs ——
+        # 之前把字幕和主体放在一条命令里，YouTube 给字幕回 429 会让整个下载
+        # 判成失败（视频其实已经下好了），这是必须拆开的原因。
+        args = self._build_download_args(url, outdir, with_subs=False)
+        before_files = {p.name for p in Path(outdir).iterdir()} if Path(outdir).is_dir() else set()
+        ok, errors = self._run_download(args, iid)
+
+        # 机器人校验/限流：换 player_client 重试一次（仅 YouTube 有这个概念）
+        if not ok and site(url) == "youtube" and any(k in errors for k in
+                          ("Sign in to confirm", "not a bot", "HTTP Error 429")):
+            self.post(lambda: self._set_progress(iid, 0))
+            self.post(lambda: self.show_banner("第一次被 YouTube 拦了，正在换线路重试…", "info"))
+            ok, errors = self._run_download(
+                self._build_download_args(url, outdir, client="web_embedded", with_subs=False), iid)
+
+        # 限流时格式列表会残缺 → 用不限高度/编码的保底格式再试一次，
+        # 宁可下低分辨率，也不要直接报 Requested format is not available
+        if not ok and "Requested format is not available" in errors:
+            self.post(lambda: self.show_banner(
+                "YouTube 返回的格式列表残缺（限流），改用保底格式重试…", "info"))
+            ok, errors = self._run_download(
+                self._build_download_args(url, outdir, client="web_embedded",
+                                          with_subs=False, fmt="bv*+ba/b"), iid)
+
+        # cookies 反而让视频被判不可用时，去掉 cookies 重试一次
+        if not ok and self._cookies_active(url) and "unavailable" in errors.lower():
+            self.post(lambda: self.show_banner(
+                "带 cookies 下载被拒，正在不带 cookies 重试…", "info"))
+            self._no_cookies_for_this = True
+            ok, errors = self._run_download(
+                self._build_download_args(url, outdir, with_subs=False), iid)
+
+        if not ok:
+            self.post(lambda: self._download_done(iid, False, errors))
+            return
+
+        # 阶段二：字幕（尽力而为，失败不影响已完成的主体）
+        if self.subs_var.get():
+            self._attach_subs(url, outdir, iid, self._find_output_video(outdir, before_files))
+
+        self.post(lambda: self._download_done(iid, True, errors))
+
+    def _build_download_args(self, url, outdir, client=None, with_subs=True, fmt=None):
+        args = self._base_args(url)
+        # youtube:player_client 只对 YouTube 有意义，绝不能套到 B 站/其他站点
+        if client and site(url) == "youtube":
+            args += ["--extractor-args", f"youtube:player_client={client}"]
+        args += [
+            # —— 抗中断：v2rayN 这类代理容易中途断流，这几项是主要防线 ——
+            "--retries", "20",              # 单文件重试次数
+            "--fragment-retries", "20",     # 分片重试
+            "--file-access-retries", "5",
+            "--retry-sleep", "exp=2:30",    # 指数退避：2 秒起，封顶 30 秒
+            "--socket-timeout", "30",
+            "--continue",                   # 断点续传（默认开启，显式声明）
+        ]
+        # —— 下载器选择 ——
+        # YouTube 对单条 HTTP 连接有强限速。内置下载器只能单连接，
+        # 实测 0.5 MiB/s；换成 aria2c 多连接后 3.0 MiB/s（约 6 倍）。
+        # aria2c 找不到时退回内置下载器（分块 + 单线程）。
+        aria = find_aria2c()
+        ca = (aria.parent / "cacert.pem") if aria else None
+        if aria and aria.is_file():
+            dargs = ("-x16 -s16 -k1M --file-allocation=none "
+                     "--console-log-level=error --retry-wait=2 --max-tries=10")
+            if ca and ca.is_file():
+                # 正斜杠：aria2c 对反斜杠路径会加载失败
+                dargs += f" --ca-certificate={str(ca).replace(os.sep, '/')}"
+            if self._want_proxy(url):
+                dargs += f" --all-proxy=http://{self.cfg['proxy']}"
+            args += ["--downloader", f"http:{aria}",
+                     "--downloader-args", f"aria2c:{dargs}"]
+        else:
+            args += ["--http-chunk-size", "10M", "--concurrent-fragments", "1"]
+        # 格式选择：分辨率优先，编码只做同分辨率内的次级偏好
+        # fmt 参数用于限流兜底重试（传死格式，不走排序）
+        q_fmt, q_sort = self._quality_format()
+        if fmt:
+            q_fmt, q_sort = fmt, None
+        args += ["-f", q_fmt]
+        if q_sort:
+            args += ["-S", q_sort]
+        args += [
+            "--merge-output-format", "mp4",
+            "--newline", "--progress",
+            "-o", os.path.join(outdir, "%(title).150B.%(ext)s"),
+        ]
+        if with_subs and self.subs_var.get():
+            if site(url) == "bilibili":
+                # B 站没有 "--write-auto-subs" 概念：字幕是 UP 主上传或 AI 字幕(ai-zh)
+                args += ["--write-subs", "--sub-langs", "zh-Hans,zh-CN,zh,ai-zh"]
+            else:
+                # 优先简体；没有则回退繁中（YouTube 台湾中文频道常只提供 zh-TW）
+                args += ["--write-auto-subs", "--write-subs",
+                         "--sub-langs", "zh-Hans,zh-CN,zh-TW,zh-Hant"]
+            args += ["--convert-subs", "srt"]
+            if self.embed_var.get():
+                args += ["--embed-subs"]
+        args += [url]
+        return args
+
+    def _find_output_video(self, outdir, before_names):
+        """找出本次下载产出的成品视频文件（排除 .f137.mp4 这类中间格式文件）。"""
+        try:
+            inter = re.compile(r"\.f\d+\.[a-z0-9]+$", re.I)
+            cands = []
+            for p in Path(outdir).iterdir():
+                if p.suffix.lower() not in (".mp4", ".mkv", ".webm"):
+                    continue
+                if inter.search(p.name) or p.name.endswith(".part"):
+                    continue
+                # 本次新增的优先；文件被覆盖（同名重下）时靠 mtime 兜底
+                if p.name not in before_names:
+                    cands.append(p)
+            if cands:
+                return max(cands, key=lambda f: f.stat().st_mtime)
+        except Exception:
+            pass
+        return None
+
+    def _attach_subs(self, url, outdir, iid, video_path=None):
+        """单独取字幕。失败只提示，绝不影响已经下好的视频。
+
+        关键：只认本次下载产生的字幕文件。
+        之前用「目录里最新的 .srt」，结果把别的视频残留的字幕嵌进了当前视频
+        （实测：唐密那集被嵌成了伊朗纪录片的中文字幕）。
+        """
+        try:
+            before = {p.name for p in Path(outdir).glob("*.srt")}
+            is_bili = site(url) == "bilibili"
+            sub_flags = (["--write-subs", "--sub-langs", "zh-Hans,zh-CN,zh,ai-zh"] if is_bili else
+                         ["--write-auto-subs", "--write-subs",
+                          "--sub-langs", "zh-Hans,zh-CN,zh-TW,zh-Hant"])
+            args = self._base_args(url) + [
+                "--skip-download"] + sub_flags + [
+                "--convert-subs", "srt",
+                "-o", os.path.join(outdir, "%(title).150B.%(ext)s"),
+                url,
+            ]
+            p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", env=subprocess_env(), timeout=240,
+                               **popen_kwargs())
+
+            # 只取本次新增的字幕
+            after = [f for f in Path(outdir).glob("*.srt") if f.name not in before]
+
+            # 再按视频文件名过滤：字幕名必须属于这个视频
+            if video_path:
+                stem = Path(video_path).stem
+                same = [f for f in after if f.name.startswith(stem)]
+                after = same or []
+
+            # 一集本来就没有字幕 → 什么都不做（不要拿别人的字幕凑数）
+            if not after:
+                if p.returncode != 0:
+                    msg = ("视频已下好，但字幕没取到（B 站字幕多为 AI 字幕，需要登录 cookies）。"
+                           if is_bili else
+                           "视频已下好，但字幕没取到（YouTube 限流）。稍后可重试。")
+                    self.post(lambda m=msg: self.show_banner(m, "warn"))
+                else:
+                    site_name = "B 站" if is_bili else "YouTube"
+                    self.post(lambda s=site_name: self.show_banner(
+                        f"视频已下好。这集 {s} 上没有中文字幕，未生成字幕。", "info"))
+                return
+
+            if self.embed_var.get():
+                self._embed_srt(video_path, after[0])
+        except Exception as e:
+            self.post(lambda: self.show_banner(f"字幕步骤出错（视频已完成）：{e}", "warn"))
+
+    def _embed_srt(self, video_path, srt):
+        """把 srt 软嵌进指定视频（mov_text）。失败保留外挂 srt，不动原文件。"""
+        tmp = None
+        try:
+            if not video_path:
+                return
+            video = Path(video_path)
+            if not video.is_file():
+                return
+            ffdir = find_ffmpeg(self.cfg) or self.ffmpeg_dir
+            ff = str(Path(ffdir) / ffmpeg_names()[0]) if ffdir else "ffmpeg"
+            tmp = video.with_name(video.stem + ".__embed.mp4")
+            cmd = [ff, "-y", "-i", str(video), "-i", str(srt),
+                   "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text",
+                   "-metadata:s:s:0", "language=chi", str(tmp)]
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=900, **popen_kwargs())
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                os.replace(tmp, video)
+                tmp = None
+        except Exception:
+            pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+    def _run_download(self, args, iid):
+        try:
+            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 bufsize=1, env=subprocess_env(), **popen_kwargs())
+        except Exception as e:
+            return False, str(e)
+
+        self._proc = p
+        errors = []
+        for line in p.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            mp = re.search(r"\[download\]\s+([\d.]+)%", line)
+            if mp:
+                pct = float(mp.group(1))
+                ms = re.search(r"\bat\s+([\d.]+\s*[KMGi]*B/s)", line)
+                me = re.search(r"\bETA\s+([\d:]+)", line)
+                speed = ms.group(1).replace(" ", "") if ms else ""
+                eta = me.group(1) if me else ""
+                self.post(lambda v=pct, sp=speed, e=eta: self._set_progress(iid, v, sp, e))
+            else:
+                # aria2c 的输出格式不同：
+                # [#2d4a41 55MiB/121MiB(46%) CN:16 DL:7.5MiB ETA:8s]
+                ma = re.search(r"\((\d+)%\)\s*CN:\d+\s*DL:([\d.]+[KMG]?i?B)(?:\s*ETA:([\d:]+))?", line)
+                if ma:
+                    pct = float(ma.group(1))
+                    sp = ma.group(2) + "/s"      # "7.5MiB" -> "7.5MiB/s"，_set_progress 会再压缩
+                    eta = ma.group(3) or ""
+                    self.post(lambda v=pct, sp=sp, e=eta: self._set_progress(iid, v, sp, e))
+                elif "ERROR" in line:
+                    errors.append(line)
+        p.wait()
+        return p.returncode == 0, "\n".join(errors)
+
+    def _set_progress(self, iid, pct, speed="", eta=""):
+        try:
+            self.pbar["value"] = pct
+            vals = list(self.queue.item(iid, "values"))
+            vals[1] = f"{pct:.1f}%"
+            if speed:
+                # 状态列宽度有限，压缩成 "1.2M/s 剩05:32"
+                sp = speed.replace("iB/s", "/s").replace("B/s", "/s")
+                # aria2c 的 ETA 是纯秒数（如 44），补个 s 免得误读成分钟
+                if eta and ":" not in eta:
+                    eta = eta + "s"
+                vals[2] = f"{sp}" + (f" 剩{eta}" if eta else "")
+            else:
+                vals[2] = "下载中"
+            self.queue.item(iid, values=vals)
+        except tk.TclError:
+            pass
+
+    def _download_done(self, iid, ok, err):
+        self.downloading = False
+        self.btn_download.configure(state="normal")
+        self.btn_cancel.configure(state="disabled")
+        if ok:
+            # 找到刚下好的文件（按修改时间取最新，排除 .part / .srt）
+            d = self.rows.get(iid) or {}
+            outdir = d.get("path", "")
+            best, best_t = None, 0
+            try:
+                for f in Path(outdir).iterdir():
+                    if f.suffix.lower() in (".mp4", ".mkv", ".webm", ".m4a", ".mp3"):
+                        t = f.stat().st_mtime
+                        if t > best_t:
+                            best, best_t = f, t
+                if best:
+                    d["file"] = str(best)
+                    self.rows[iid] = d
+            except OSError:
+                pass
+        try:
+            vals = list(self.queue.item(iid, "values"))
+            vals[1] = "100%" if ok else vals[1]
+            vals[2] = "完成" if ok else "失败"
+            self.queue.item(iid, values=vals)
+        except tk.TclError:
+            pass
+        if ok:
+            self.pbar["value"] = 100
+            self.status_var.set("下载完成")
+            self.clear_banner()
+            f = (self.rows.get(iid) or {}).get("file")
+            if f:
+                self._last_file = f
+                self.path_bar.configure(text="📁 " + f + "   （点击打开）")
+        else:
+            msg = self._pretty_error(err, (self.rows.get(iid) or {}).get("url", "")) if err else "下载失败，未知原因"
+            self.status_var.set("下载失败")
+            self.show_banner(msg, "err")
+
+    def cancel(self):
+        p = getattr(self, "_proc", None)
+        if p and p.poll() is None:
+            try:
+                if IS_WIN:
+                    p.terminate()
+                else:
+                    # macOS/Linux：连 ffmpeg 等子进程一起停，否则会留下孤儿进程
+                    import signal
+                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            self.status_var.set("已停止")
+
+    def _open_last_file(self, event=None):
+        if self._last_file and os.path.isfile(self._last_file):
+            try:
+                open_path(self._last_file)
+            except OSError:
+                pass
+        elif self._last_file:
+            try:
+                open_path(os.path.dirname(self._last_file))
+            except OSError:
+                pass
+
+    def open_download_dir(self):
+        """打开下载文件夹；刚下好的文件在的话，直接在文件管理器里选中它。"""
+        f = getattr(self, "_last_file", None)
+        if f and os.path.isfile(f):
+            reveal_path(f)
+            return
+        d = self.dir_var.get().strip()
+        if not d:
+            self.show_banner("还没设置保存目录（在「保存到」里选一个）。", "warn")
+            return
+        try:
+            Path(d).mkdir(parents=True, exist_ok=True)
+            open_path(d)
+        except OSError:
+            self.show_banner("打不开：" + d, "warn")
+
+    def on_queue_double(self, event):
+        sel = self.queue.selection()
+        if not sel:
+            return
+        d = self.rows.get(sel[0])
+        if not d:
+            return
+        # 优先用实际下载到的文件
+        target = d.get("file")
+        if target and os.path.isfile(target):
+            try:
+                open_path(target)
+                return
+            except OSError:
+                pass
+        try:
+            open_path(d["path"])
+        except OSError:
+            self.show_banner("打不开目录：" + d["path"])
+
+    # ---- 设置 ----
+    def open_settings(self):
+        w = tk.Toplevel(self)
+        w.title("设置")
+        w.geometry("660x470")
+        w.transient(self)
+        w.grab_set()
+
+        frm = ttk.Frame(w, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="ffmpeg 目录").grid(row=0, column=0, sticky="w", pady=6)
+        ff = tk.StringVar(value=self.ffmpeg_dir or self.cfg.get("ffmpeg_dir", ""))
+        ttk.Entry(frm, textvariable=ff, width=40).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(frm, text="…", width=3,
+                   command=lambda: ff.set(filedialog.askdirectory() or ff.get())
+                   ).grid(row=0, column=2)
+
+        ttk.Label(frm, text="代理地址").grid(row=1, column=0, sticky="w", pady=6)
+        px = tk.StringVar(value=self.cfg.get("proxy", ""))
+        ttk.Entry(frm, textvariable=px, width=40).grid(row=1, column=1, sticky="ew", padx=6)
+
+        up = tk.BooleanVar(value=self.cfg.get("use_proxy", True))
+        prow = ttk.Frame(frm)
+        prow.grid(row=2, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(prow, text="YouTube 走代理", variable=up).pack(side="left")
+        upb = tk.BooleanVar(value=self.cfg.get("use_proxy_bilibili", False))
+        ttk.Checkbutton(prow, text="B 站也走代理（一般不用）", variable=upb).pack(side="left", padx=(12, 0))
+
+        ttk.Label(frm, text="YouTube cookies").grid(row=3, column=0, sticky="w", pady=6)
+        ck = tk.StringVar(value=self.cfg.get("cookies_file", ""))
+        ttk.Entry(frm, textvariable=ck, width=40).grid(row=3, column=1, sticky="ew", padx=6)
+
+        def pick_ck():
+            p = filedialog.askopenfilename(
+                title="选择 cookies.txt",
+                filetypes=[("Cookies 文本", "*.txt"), ("所有文件", "*.*")])
+            if p:
+                ck.set(p)
+        ttk.Button(frm, text="…", width=3, command=pick_ck).grid(row=3, column=2)
+
+        ttk.Label(frm, text="B 站 cookies").grid(row=4, column=0, sticky="w", pady=6)
+        cb = tk.StringVar(value=self.cfg.get("cookies_file_bili", ""))
+        ttk.Entry(frm, textvariable=cb, width=40).grid(row=4, column=1, sticky="ew", padx=6)
+
+        def pick_cb():
+            p = filedialog.askopenfilename(
+                title="选择 B 站 cookies.txt",
+                filetypes=[("Cookies 文本", "*.txt"), ("所有文件", "*.*")])
+            if p:
+                cb.set(p)
+        ttk.Button(frm, text="…", width=3, command=pick_cb).grid(row=4, column=2)
+
+        ttk.Label(frm, text="提示：代理端口可从系统 Internet 设置读取，\n"
+                            "常见 7890（Clash/ClashX）或 10808（v2rayN）。\n"
+                            "若提示「验证身份」，多半是 VPN 出口 IP 被标记：\n"
+                            "换一条代理，或导入浏览器 cookies（Chrome 装\n"
+                            "「Get cookies.txt LOCALLY」导出 youtube.com 即可）。\n"
+                            "B 站：直连即可；1080P+/4K、大会员、UP 主字幕\n"
+                            "需要导入 bilibili.com 的登录 cookies。",
+                  foreground="#666", justify="left").grid(row=5, column=1, sticky="w", padx=6, pady=8)
+
+        def ok():
+            self.cfg["ffmpeg_dir"] = ff.get().strip()
+            self.cfg["proxy"] = px.get().strip()
+            self.cfg["use_proxy"] = up.get()
+            self.cfg["use_proxy_bilibili"] = upb.get()
+            self.cfg["cookies_file"] = ck.get().strip()
+            self.cfg["cookies_file_bili"] = cb.get().strip()
+            save_config(self.cfg)
+            self.ffmpeg_dir = find_ffmpeg(self.cfg)
+            self._check_env()
+            w.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=6, column=0, columnspan=3, sticky="e", pady=10)
+        ttk.Button(btns, text="保存", command=ok, width=10).pack(side="right")
+        ttk.Button(btns, text="取消", command=w.destroy, width=10).pack(side="right", padx=6)
+
+        frm.columnconfigure(1, weight=1)
+
+
+def enable_dpi_awareness():
+    """高 DPI 屏幕（如 125%/150% 缩放）下启用 DPI 感知，避免 Windows 位图拉伸导致界面模糊。"""
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        # Windows 8.1+：system DPI aware
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        return 1.0
+    return 1.0
+
+
+def main():
+    # 打包后：.app 里没有独立的 python 解释器，用它自身当 yt-dlp 的 CLI 入口
+    if len(sys.argv) > 1 and sys.argv[1] == "--ytdlp":
+        sys.argv = ["yt-dlp"] + sys.argv[2:]
+        from yt_dlp import main as ytdlp_main
+        ytdlp_main()
+        return
+
+    # PyInstaller 下 yt-dlp 若启用多进程/并发分片，需要这一步
+    try:
+        import multiprocessing
+        multiprocessing.freeze_support()
+    except Exception:
+        pass
+
+    enable_dpi_awareness()
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

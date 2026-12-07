@@ -1,0 +1,4 @@
+# 运行时依赖（macOS）
+# yt-dlp 也可以直接用程序自带的 vendor/yt_dlp，不装也能下载
+pillow>=10.0
+yt-dlp
