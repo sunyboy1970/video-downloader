@@ -85,7 +85,7 @@ py -m pip install pyinstaller pillow
 py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
   --add-data "vendor;vendor" ^
   --add-binary "bin/aria2c.exe;bin" ^
-  --add-binary "bin/cacert.pem;bin" ^
+  --add-data "bin/cacert.pem;bin" ^
   downloader_gui.py
 ```
 
