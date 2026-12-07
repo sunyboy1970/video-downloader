@@ -30,6 +30,8 @@
 | macOS | `video-downloader-1.0.0-macOS.zip` | 含 pkg + 安装说明，方便转发 |
 | Windows | `video-downloader-1.0.0-windows.zip` | 免安装 exe，解压后双击 `视频下载器.exe`（GitHub Actions 构建） |
 
+> Windows exe 未做代码签名，首次运行可能被 SmartScreen 拦截：点“更多信息 → 仍要运行”。
+>
 也可以直接克隆本仓库，按下面的“源码运行”操作。
 
 ---
