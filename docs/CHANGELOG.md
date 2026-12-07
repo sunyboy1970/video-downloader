@@ -12,3 +12,4 @@
 - 断点续传、失败重试、cookies 失效自动降级重试。
 - Windows 自带 aria2c 多连接加速；macOS 检测到 aria2c 时自动使用。
 - macOS 提供源码启动、一键打包 `.app` 和 `.pkg` 安装包。
+- Windows exe 由 GitHub Actions 在 `windows-latest` 上自动构建并附加到 Release。
