@@ -26,8 +26,8 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS | `视频下载器-1.0.0.pkg` | 双击安装到“应用程序”（Intel 版，Apple Silicon 走 Rosetta 2） |
-| macOS | `视频下载器-1.0.0-macOS.zip` | 含 pkg + 安装说明，方便转发 |
+| macOS | `video-downloader-1.0.0-macOS.pkg` | 双击安装到“应用程序”（Intel 版，Apple Silicon 走 Rosetta 2） |
+| macOS | `video-downloader-1.0.0-macOS.zip` | 含 pkg + 安装说明，方便转发 |
 | Windows | `video-downloader-1.0.0-windows.zip` | 免安装 exe，解压后双击 `视频下载器.exe`（GitHub Actions 构建） |
 
 也可以直接克隆本仓库，按下面的“源码运行”操作。
@@ -97,7 +97,7 @@ py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
 
 ### 方案 A：安装包（推荐给普通用户）
 
-1. 从 [Releases](../../releases/latest) 下载 `视频下载器-1.0.0.pkg`；
+1. 从 [Releases](../../releases/latest) 下载 `video-downloader-1.0.0-macOS.pkg`；
 2. 双击安装，默认装到 `/Applications`；
 3. 首次打开若提示“无法验证开发者”：右键 App → **打开** → 再点“打开”。
 

@@ -84,7 +84,7 @@ pkgbuild --root pkg-root \
 productbuild --distribution distribution.xml \
   --resources resources \
   --package-path . \
-  视频下载器-1.0.0.pkg
+  video-downloader-1.0.0-macOS.pkg
 ```
 
 未使用 Apple Developer ID 签名/公证的 pkg，在别的 Mac 上首次打开会被 Gatekeeper 拦截，需要右键“打开”或在“隐私与安全性”里放行。
