@@ -21,9 +21,10 @@ python downloader_gui.py
 ```bat
 py -m pip install pyinstaller pillow yt-dlp
 :: 把 ffmpeg.exe、ffprobe.exe 放进 bin\（本地打包时准备，不提交进 git）
-py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
+py -m PyInstaller --noconfirm --clean --windowed --name Plume --icon AppIcon.ico ^
   --collect-all yt_dlp ^
   --hidden-import optparse ^
+  --add-data "AppIcon.ico;." ^
   --add-binary "bin/aria2c.exe;bin" ^
   --add-binary "bin/ffmpeg.exe;bin" ^
   --add-binary "bin/ffprobe.exe;bin" ^
@@ -32,9 +33,11 @@ py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
   downloader_gui.py
 ```
 
-输出：`dist\视频下载器\`。
+输出：`dist\Plume\`。
 
-也可以直接用 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 `Build Windows exe` workflow），Actions 会自动下载 ffmpeg、打包，并把 `video-downloader-1.0.2-windows.zip` 附加到对应 Release。
+图标由 `make_icon_windows.py` 从 `assets/PlumeIcon.png` 生成 `AppIcon.ico`；exe 图标和 Tk 窗口图标都用它。
+
+也可以直接用 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 `Build Windows exe` workflow），Actions 会自动下载 ffmpeg、打包，并把 `plume-1.1.0-windows.zip` 附加到对应 Release。
 
 说明：
 
@@ -117,7 +120,7 @@ productbuild --distribution distribution.xml \
 
 - [ ] `python -m py_compile downloader_gui.py`
 - [ ] 源码模式能启动，能解析一个测试链接
-- [ ] 源码模式 `vendor/yt_dlp/version.py` 版本符合预期；Windows 打包版 `视频下载器.exe --ytdlp --version` 正常
+- [ ] 源码模式 `vendor/yt_dlp/version.py` 版本符合预期；Windows 打包版 `Plume.exe --ytdlp --version` 正常
 - [ ] Windows 包的 `_internal\bin` 内含 `ffmpeg.exe`、`ffprobe.exe`、`aria2c.exe`
 - [ ] 不把 `config.json`、cookies、日志、`dist/`、`build/` 提交进仓库
 - [ ] macOS pkg 内的 App 通过 `codesign --verify --deep --strict`

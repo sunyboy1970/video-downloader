@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 — 2026-12-08
+
+Windows 版品牌更新（macOS 包暂时保持 1.0.1，未重新打包）。
+
+- 应用更名为 **Plume**，窗口标题同步；Windows 发布包改为 `plume-1.1.0-windows.zip`，主程序为 `Plume.exe`。
+- 新图标：暖纸底、墨绿羽片、金色羽轴与珊瑚色笔尖；提供多尺寸 `AppIcon.ico`，exe 与窗口图标统一。
+- 新增 `make_icon_windows.py`，可从 `assets/PlumeIcon.png` 重新生成 `.ico`。
+- 配置目录继续使用 `%APPDATA%\VideoDownloader`，从 1.0.2 升级不丢设置。
+- macOS 打包文件与发布物本次未改动。
+
 ## 1.0.2 — 2026-12-08
 
 Windows 专项修复（主程序同步改进）。

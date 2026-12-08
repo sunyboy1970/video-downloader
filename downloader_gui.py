@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-阿加莎的视频下载器 —— 基于 yt-dlp 的图形界面
+Plume —— 基于 yt-dlp 的图形界面
 
 设计要点（按用户偏好）：
   * 粘贴 URL 自动开始解析，不点按钮
@@ -35,6 +35,20 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 RES_DIR = Path(getattr(sys, "_MEIPASS", SCRIPT_DIR))
 
 
+def apply_window_icon(window):
+    """Windows 标题栏/任务栏使用随包携带的 Plume 图标；其他平台保持默认。"""
+    if not IS_WIN:
+        return
+    icon_path = RES_DIR / "AppIcon.ico"
+    if not icon_path.is_file():
+        icon_path = SCRIPT_DIR / "AppIcon.ico"
+    if icon_path.is_file():
+        try:
+            window.iconbitmap(default=str(icon_path))
+        except tk.TclError:
+            pass
+
+
 def app_data_dir():
     """配置放用户可写目录：.app 包内部是只读的（而且改了会破坏签名）。"""
     if IS_MAC:
@@ -61,8 +75,8 @@ if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_VERSION = "1.0.2"
-APP_TITLE = f"视频下载器 · YouTube / B站 · v{APP_VERSION}"
+APP_VERSION = "1.1.0"
+APP_TITLE = f"Plume · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
 LOG_FILE = app_data_dir() / "last-download.log"
@@ -274,6 +288,7 @@ class App(tk.Tk):
         super().__init__()
         self.cfg = load_config()
         self.title(APP_TITLE)
+        apply_window_icon(self)
         # 按系统 DPI 缩放窗口尺寸（125% 屏上不至于显得过小）
         if IS_MAC:
             # macOS 的 Tk 已按点（point）渲染，再乘 Windows 式比例会让窗口过大

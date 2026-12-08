@@ -52,7 +52,9 @@ jobs:
       - name: Build with PyInstaller
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --windowed --name 视频下载器 `
+          if (-not (Test-Path "AppIcon.ico")) { throw "AppIcon.ico missing" }
+          pyinstaller --noconfirm --clean --windowed --name Plume `
+            --icon AppIcon.ico `
             --collect-all yt_dlp `
             --hidden-import optparse `
             --add-binary "bin/aria2c.exe;bin" `
@@ -60,31 +62,41 @@ jobs:
             --add-binary "bin/ffmpeg.exe;bin" `
             --add-binary "bin/ffprobe.exe;bin" `
             --add-data "bin/ffmpeg-LICENSE.txt;bin" `
+            --add-data "AppIcon.ico;." `
             downloader_gui.py
 
       - name: Smoke test yt-dlp entry
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist/视频下载器/_internal/bin/ffmpeg.exe")) {
+          if (-not (Test-Path "dist/Plume/_internal/bin/ffmpeg.exe")) {
             throw "bundled ffmpeg missing"
           }
-          python -c "import subprocess,sys; exe=r'dist\视频下载器\视频下载器.exe'; r=subprocess.run([exe,'--ytdlp','--version'], capture_output=True, timeout=120); print('SMOKE_EXIT', r.returncode); sys.exit(r.returncode)"
+          python -c "import subprocess,sys; exe=r'dist\Plume\Plume.exe'; r=subprocess.run([exe,'--ytdlp','--version'], capture_output=True, timeout=120); print('SMOKE_EXIT', r.returncode); sys.exit(r.returncode)"
 
       - name: Zip portable folder
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/视频下载器" -DestinationPath "dist/video-downloader-1.0.2-windows.zip" -Force
+          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.1.0-windows.zip" -Force
           Get-ChildItem dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: video-downloader-windows
-          path: dist/video-downloader-1.0.2-windows.zip
+          name: plume-windows
+          path: dist/plume-1.1.0-windows.zip
 
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/video-downloader-1.0.2-windows.zip
-          generate_release_notes: true
+          name: "Plume 1.1.0 · Windows"
+          body: |
+            ## Plume 1.1.0 · Windows 便携版
+
+            Windows 版正式更名为 **Plume**，采用新图标；下载与合并逻辑与 1.0.2 一致。
+
+            - 解压整个 `Plume` 文件夹后双击 `Plume.exe`；`_internal` 必须一起保留。
+            - 配置仍使用 `%APPDATA%\VideoDownloader`，从 1.0.2 升级不会丢设置。
+            - 未做代码签名；首次运行如遇 SmartScreen，选“更多信息 → 仍要运行”。
+            - macOS 包暂时保持 1.0.1，本次未重建。
+          files: dist/plume-1.1.0-windows.zip

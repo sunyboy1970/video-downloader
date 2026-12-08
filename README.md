@@ -1,10 +1,12 @@
-# 视频下载器 · YouTube / B站
+# Plume · YouTube / B站
 
 一个基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 的桌面视频下载器，支持 **Windows** 和 **macOS**。
 
 粘贴链接自动解析，只下载当前这一个视频；自动匹配简体中文字幕，1080P 优先 H.264，支持断点续传、代理和 cookies。
 
 > 仅用于下载你有权保存的内容。请遵守 YouTube、B站等网站的服务条款及当地法律。
+
+> **Windows 版已更名为 Plume（v1.1.0）。** macOS 版暂时仍以“视频下载器”1.0.1 发布，后续再同步。
 
 ---
 
@@ -28,7 +30,7 @@
 |---|---|---|
 | macOS | `video-downloader-1.0.1-macOS.pkg` | 双击安装到“应用程序”（内置 aria2c 多连接，Intel 版，Apple Silicon 走 Rosetta 2） |
 | macOS | `video-downloader-1.0.1-macOS.zip` | 含 pkg + 安装说明，方便转发 |
-| Windows | `video-downloader-1.0.2-windows.zip` | 免安装 exe，内置 ffmpeg + aria2c，解压后双击 `视频下载器.exe`（GitHub Actions 构建） |
+| Windows | `plume-1.1.0-windows.zip` | 免安装 exe，内置 ffmpeg + aria2c，解压后双击 `Plume.exe`（GitHub Actions 构建） |
 
 > Windows exe 未做代码签名，首次运行可能被 SmartScreen 拦截：点“更多信息 → 仍要运行”。
 >
@@ -38,7 +40,7 @@
 
 ## Windows：源码运行
 
-> 不想装 Python？直接下载 Release 里的 `video-downloader-1.0.2-windows.zip`，解压双击 `视频下载器.exe` 即可。以下是从源码运行/二次打包的步骤。
+> 不想装 Python？直接下载 Release 里的 `plume-1.1.0-windows.zip`，解压双击 `Plume.exe` 即可。以下是从源码运行/二次打包的步骤。
 
 ### 1. 安装 Python
 
@@ -82,9 +84,10 @@ Windows 上安装 PyInstaller 后执行：
 
 ```bat
 py -m pip install pyinstaller pillow yt-dlp
-py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
+py -m PyInstaller --noconfirm --clean --windowed --name Plume --icon AppIcon.ico ^
   --collect-all yt_dlp ^
   --hidden-import optparse ^
+  --add-data "AppIcon.ico;." ^
   --add-binary "bin/aria2c.exe;bin" ^
   --add-data "bin/cacert.pem;bin" ^
   --add-binary "bin/ffmpeg.exe;bin" ^
@@ -94,7 +97,7 @@ py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
 
 > 先把 `ffmpeg.exe` / `ffprobe.exe` 放进 `bin\`，或直接从 Release 下载已内置 ffmpeg 的完整包。
 
-生成在 `dist\视频下载器\`。把整个目录压缩后即可分发；目标电脑不需要安装 Python。
+生成在 `dist\Plume\`。把整个目录压缩后即可分发；目标电脑不需要安装 Python。
 
 > 注意：PyInstaller 不能跨平台打包。Windows 的 exe 必须在 Windows 上生成；macOS 的 `.app` 必须在 macOS 上生成。
 
@@ -179,7 +182,7 @@ YouTube 和 B站各有一个 cookies 字段，互不混用。使用 Netscape 格
 | 平台 | 位置 |
 |---|---|
 | Windows 源码 | 项目目录 `config.json` |
-| Windows exe | `%APPDATA%\VideoDownloader\config.json` |
+| Windows exe | `%APPDATA%\VideoDownloader\config.json`（Plume 沿用旧目录，升级 1.0.2 不丢设置） |
 | macOS | `~/Library/Application Support/VideoDownloader/config.json` |
 
 删除配置文件即可恢复默认（不会删除已下载的视频）。
@@ -194,15 +197,19 @@ video-downloader/
 ├─ 启动下载器.bat            # Windows 源码启动器
 ├─ 启动下载器.command        # macOS 源码启动器
 ├─ build_mac.command        # macOS 一键打包 .app
-├─ video_downloader.spec    # PyInstaller 配置
-├─ make_icon.py             # 生成 AppIcon.png / .icns
+├─ video_downloader.spec    # macOS PyInstaller 配置
+├─ AppIcon.ico              # Windows exe / 窗口图标
+├─ make_icon.py             # 生成 macOS AppIcon.png / .icns
+├─ make_icon_windows.py     # 从 PlumeIcon.png 生成 AppIcon.ico
 ├─ requirements.txt         # 运行依赖
 ├─ vendor/yt_dlp/           # 随包携带的 yt-dlp
 ├─ vendor/aria2c            # macOS 内置 aria2c 1.37.0
 ├─ bin/
 │  ├─ aria2c.exe            # Windows 可选加速器
 │  └─ cacert.pem            # aria2c 证书
-├─ assets/AppIcon.png
+├─ assets/
+│  ├─ AppIcon.png           # macOS 图标源
+│  └─ PlumeIcon.png         # Plume 图标源
 └─ docs/
    ├─ BUILD.md
    └─ INSTALL-macOS.txt
