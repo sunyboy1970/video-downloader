@@ -18,7 +18,7 @@
 - **代理可配**：YouTube 可走代理，B站默认直连；两个站点可使用不同的 cookies。
 - **aria2c 加速**：Windows 自带 `bin/aria2c.exe`；macOS 1.0.1 起在 `Contents/Frameworks/bin/aria2c` 内置官方 1.37.0，自动启用多连接。
 - **错误行内提示**：解析/下载失败直接在界面显示中文原因，不弹模态窗。
-- **完全独立**：`vendor/yt_dlp` 随项目携带，不依赖系统里安装的 yt-dlp。
+- **完全独立**：源码模式可用 `vendor/yt_dlp`；Windows 打包版内置 pip 收集的 yt-dlp，不依赖系统环境。
 
 ## 下载
 
@@ -28,7 +28,7 @@
 |---|---|---|
 | macOS | `video-downloader-1.0.1-macOS.pkg` | 双击安装到“应用程序”（内置 aria2c 多连接，Intel 版，Apple Silicon 走 Rosetta 2） |
 | macOS | `video-downloader-1.0.1-macOS.zip` | 含 pkg + 安装说明，方便转发 |
-| Windows | `video-downloader-1.0.0-windows.zip` | 免安装 exe，解压后双击 `视频下载器.exe`（GitHub Actions 构建） |
+| Windows | `video-downloader-1.0.2-windows.zip` | 免安装 exe，内置 ffmpeg + aria2c，解压后双击 `视频下载器.exe`（GitHub Actions 构建） |
 
 > Windows exe 未做代码签名，首次运行可能被 SmartScreen 拦截：点“更多信息 → 仍要运行”。
 >
@@ -38,7 +38,7 @@
 
 ## Windows：源码运行
 
-> 不想装 Python？直接下载 Release 里的 `video-downloader-1.0.0-windows.zip`，解压双击 `视频下载器.exe` 即可。以下是从源码运行/二次打包的步骤。
+> 不想装 Python？直接下载 Release 里的 `video-downloader-1.0.2-windows.zip`，解压双击 `视频下载器.exe` 即可。以下是从源码运行/二次打包的步骤。
 
 ### 1. 安装 Python
 
@@ -50,9 +50,9 @@
 python --version
 ```
 
-### 2. 安装 ffmpeg（可选，但建议）
+### 2. 安装 ffmpeg（源码运行必需）
 
-1080P 及以上需要 ffmpeg 合并音视频。任选一种：
+1080P 及以上要把视频流和音频流合并成 mp4，必须有 ffmpeg。Release 里的 Windows 包已经内置；源码运行任选一种：
 
 ```bat
 winget install Gyan.FFmpeg
@@ -81,13 +81,18 @@ python -m pip install pillow
 Windows 上安装 PyInstaller 后执行：
 
 ```bat
-py -m pip install pyinstaller pillow
+py -m pip install pyinstaller pillow yt-dlp
 py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
-  --add-data "vendor;vendor" ^
+  --collect-all yt_dlp ^
+  --hidden-import optparse ^
   --add-binary "bin/aria2c.exe;bin" ^
   --add-data "bin/cacert.pem;bin" ^
+  --add-binary "bin/ffmpeg.exe;bin" ^
+  --add-binary "bin/ffprobe.exe;bin" ^
   downloader_gui.py
 ```
+
+> 先把 `ffmpeg.exe` / `ffprobe.exe` 放进 `bin\`，或直接从 Release 下载已内置 ffmpeg 的完整包。
 
 生成在 `dist\视频下载器\`。把整个目录压缩后即可分发；目标电脑不需要安装 Python。
 

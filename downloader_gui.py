@@ -18,6 +18,7 @@ import queue
 import shutil
 import threading
 import subprocess
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
@@ -54,13 +55,17 @@ def app_data_dir():
 
 # ---------- 让工具自带 yt_dlp（不依赖外部环境） ----------
 _VENDOR = RES_DIR / "vendor"
-if _VENDOR.is_dir():
+# Windows 打包版用 PyInstaller 收集的 pip yt_dlp；若让 vendor 抢先进入 sys.path，
+# 冻结环境里会缺模块（1.0.0 的 ModuleNotFoundError: optparse 就是这么来的）。
+if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_TITLE = "视频下载器 · YouTube / B站 · yt-dlp"
+APP_VERSION = "1.0.2"
+APP_TITLE = f"视频下载器 · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
+LOG_FILE = app_data_dir() / "last-download.log"
 
 # 字体：macOS 上没有微软雅黑，用苹方；等宽字体同样分平台
 UI_FONT = "PingFang SC" if IS_MAC else "Microsoft YaHei UI"
@@ -726,6 +731,12 @@ class App(tk.Tk):
             return f"代理连不上（{self.cfg.get('proxy')}）。请在设置里改代理端口或关闭代理。"
         if "Unable to download webpage" in s or "timed out" in s.lower():
             return f"网络连不上 YouTube。检查代理（当前 {self.cfg.get('proxy')}）是否在运行。"
+        if "exited with code 16" in s or "errorCode=16" in s:
+            return ("目标文件名被占用/无法写入（aria2c 错误 16）。\n"
+                    "常见原因：同名 mp4 正被播放器或资源管理器打开，或上次残留文件被锁。\n"
+                    "程序已自动换唯一文件名重试；若仍失败，请关闭占用该文件的程序，"
+                    "或在设置里换一个保存目录。\n"
+                    f"日志：{LOG_FILE}")
         if "ffmpeg" in s.lower():
             return "ffmpeg 路径有问题，请在设置里重新指定 ffmpeg 所在目录。"
 
@@ -866,6 +877,16 @@ class App(tk.Tk):
     def download(self):
         if not self.current_info or self.downloading:
             return
+        # 启动后才把 ffmpeg 放进来的情况：这里再找一次，不必重启程序
+        if not self.ffmpeg_dir:
+            self.ffmpeg_dir = find_ffmpeg(self.cfg)
+        if not self.ffmpeg_dir:
+            self.show_banner(
+                "未找到 ffmpeg：1080p 要把视频流和音频流合并成 mp4。\n"
+                "请使用完整程序包（_internal/bin 自带 ffmpeg.exe），"
+                "或在「设置 → ffmpeg 目录」指定 ffmpeg.exe 所在目录。", "err")
+            self.status_var.set("缺少 ffmpeg")
+            return
         url = self.current_info["url"]
         title = self.current_info["info"].get("title") or "video"
 
@@ -910,6 +931,7 @@ class App(tk.Tk):
         # 判成失败（视频其实已经下好了），这是必须拆开的原因。
         args = self._build_download_args(url, outdir, with_subs=False)
         before_files = {p.name for p in Path(outdir).iterdir()} if Path(outdir).is_dir() else set()
+        started = time.time()
         ok, errors = self._run_download(args, iid)
 
         # 机器人校验/限流：换 player_client 重试一次（仅 YouTube 有这个概念）
@@ -937,17 +959,44 @@ class App(tk.Tk):
             ok, errors = self._run_download(
                 self._build_download_args(url, outdir, with_subs=False), iid)
 
+        # aria2c 报 16：目标文件名被占用/无法创建（常见于同名 mp4 正被播放器打开）。
+        # 先换带视频 ID 的唯一文件名；仍不行就退回内置下载器。
+        if not ok and ("exited with code 16" in errors or "errorCode=16" in errors):
+            self.post(lambda: self.show_banner(
+                "目标文件名被占用或无法写入，正在换一个唯一文件名重试…", "info"))
+            ok, errors = self._run_download(
+                self._build_download_args(url, outdir, with_subs=False, unique=True), iid)
+            if not ok and ("exited with code 16" in errors or "errorCode=16" in errors):
+                self.post(lambda: self.show_banner(
+                    "换名后仍被占用，改用内置下载器再试一次…", "info"))
+                ok, errors = self._run_download(
+                    self._build_download_args(url, outdir, with_subs=False,
+                                              unique=True, native=True), iid)
+
         if not ok:
             self.post(lambda: self._download_done(iid, False, errors))
             return
 
+        video = self._find_output_video(outdir, before_files, started - 2)
+        if video is None:
+            # 进程 0 退出却没有成品：典型是 ffmpeg 丢失，音视频只下了一半
+            self.post(lambda: self._download_done(
+                iid, False,
+                (errors + "\n" if errors else "") +
+                "下载进程结束了，但没有生成成品视频文件。\n"
+                "常见原因：ffmpeg 缺失或中途被杀，音视频没能合并。\n"
+                f"日志：{LOG_FILE}"))
+            return
+        self.rows[iid]["file"] = str(video)
+
         # 阶段二：字幕（尽力而为，失败不影响已完成的主体）
         if self.subs_var.get():
-            self._attach_subs(url, outdir, iid, self._find_output_video(outdir, before_files))
+            self._attach_subs(url, outdir, iid, video)
 
         self.post(lambda: self._download_done(iid, True, errors))
 
-    def _build_download_args(self, url, outdir, client=None, with_subs=True, fmt=None):
+    def _build_download_args(self, url, outdir, client=None, with_subs=True, fmt=None,
+                             unique=False, native=False):
         args = self._base_args(url)
         # youtube:player_client 只对 YouTube 有意义，绝不能套到 B 站/其他站点
         if client and site(url) == "youtube":
@@ -967,12 +1016,14 @@ class App(tk.Tk):
         # aria2c 找不到时退回内置下载器（分块 + 单线程）。
         aria = find_aria2c()
         ca = (aria.parent / "cacert.pem") if aria else None
-        if aria and aria.is_file():
+        if aria and aria.is_file() and not native:
             dargs = ("-x16 -s16 -k1M --file-allocation=none "
                      "--console-log-level=error --retry-wait=2 --max-tries=10")
             if ca and ca.is_file():
-                # 正斜杠：aria2c 对反斜杠路径会加载失败
-                dargs += f" --ca-certificate={str(ca).replace(os.sep, '/')}"
+                # 正斜杠 + 引号：路径里有空格（如 D:\InvoVault for windows）时，
+                # 不加引号会被 shlex 拆成两段，aria2c 直接退出。
+                ca_arg = str(ca).replace(os.sep, "/")
+                dargs += f' --ca-certificate="{ca_arg}"'
             if self._want_proxy(url):
                 dargs += f" --all-proxy=http://{self.cfg['proxy']}"
             args += ["--downloader", f"http:{aria}",
@@ -990,7 +1041,9 @@ class App(tk.Tk):
         args += [
             "--merge-output-format", "mp4",
             "--newline", "--progress",
-            "-o", os.path.join(outdir, "%(title).150B.%(ext)s"),
+            "-o", os.path.join(outdir,
+                               "%(title).120B [%(id)s].%(ext)s" if unique
+                               else "%(title).150B.%(ext)s"),
         ]
         if with_subs and self.subs_var.get():
             if site(url) == "bilibili":
@@ -1006,19 +1059,27 @@ class App(tk.Tk):
         args += [url]
         return args
 
-    def _find_output_video(self, outdir, before_names):
+    def _find_output_video(self, outdir, before_names, since=0):
         """找出本次下载产出的成品视频文件（排除 .f137.mp4 这类中间格式文件）。"""
         try:
             inter = re.compile(r"\.f\d+\.[a-z0-9]+$", re.I)
             cands = []
             for p in Path(outdir).iterdir():
-                if p.suffix.lower() not in (".mp4", ".mkv", ".webm"):
+                try:
+                    if not p.is_file():
+                        continue
+                    if p.suffix.lower() not in (".mp4", ".mkv", ".webm"):
+                        continue
+                    if inter.search(p.name) or p.name.endswith(".part"):
+                        continue
+                    st = p.stat()
+                    if st.st_size <= 0:
+                        continue
+                    # 本次新增，或同名覆盖后 mtime 变新
+                    if p.name not in before_names or st.st_mtime >= since:
+                        cands.append(p)
+                except OSError:
                     continue
-                if inter.search(p.name) or p.name.endswith(".part"):
-                    continue
-                # 本次新增的优先；文件被覆盖（同名重下）时靠 mtime 兜底
-                if p.name not in before_names:
-                    cands.append(p)
             if cands:
                 return max(cands, key=lambda f: f.stat().st_mtime)
         except Exception:
@@ -1112,12 +1173,34 @@ class App(tk.Tk):
         except Exception as e:
             return False, str(e)
 
+        # 完整输出留档：界面只显示摘要，排障要看原文
+        # Windows: %APPDATA%\VideoDownloader\last-download.log
+        log = None
+        try:
+            if LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+                LOG_FILE.replace(LOG_FILE.with_name("last-download.1.log"))
+        except OSError:
+            pass
+        try:
+            log = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
+            log.write("\n" + "=" * 70 + "\n")
+            log.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+            log.write(" ".join(f'"{a}"' if " " in str(a) else str(a) for a in args) + "\n")
+            log.flush()
+        except OSError:
+            log = None
+
         self._proc = p
         errors = []
         for line in p.stdout:
             line = line.rstrip()
             if not line:
                 continue
+            if log:
+                try:
+                    log.write(line + "\n")
+                except OSError:
+                    pass
             mp = re.search(r"\[download\]\s+([\d.]+)%", line)
             if mp:
                 pct = float(mp.group(1))
@@ -1135,9 +1218,16 @@ class App(tk.Tk):
                     sp = ma.group(2) + "/s"      # "7.5MiB" -> "7.5MiB/s"，_set_progress 会再压缩
                     eta = ma.group(3) or ""
                     self.post(lambda v=pct, sp=sp, e=eta: self._set_progress(iid, v, sp, e))
-                elif "ERROR" in line:
+                elif "ERROR" in line or "Exception:" in line or "errorCode=" in line:
                     errors.append(line)
         p.wait()
+        if log:
+            try:
+                log.write(f"EXIT {p.returncode}\n")
+                log.flush()
+                log.close()
+            except OSError:
+                pass
         return p.returncode == 0, "\n".join(errors)
 
     def _set_progress(self, iid, pct, speed="", eta=""):
@@ -1163,21 +1253,25 @@ class App(tk.Tk):
         self.btn_download.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
         if ok:
-            # 找到刚下好的文件（按修改时间取最新，排除 .part / .srt）
+            # 只认成品视频：绝不把分离的 .m4a 音轨当成下载结果
             d = self.rows.get(iid) or {}
-            outdir = d.get("path", "")
-            best, best_t = None, 0
-            try:
-                for f in Path(outdir).iterdir():
-                    if f.suffix.lower() in (".mp4", ".mkv", ".webm", ".m4a", ".mp3"):
+            best = d.get("file") or ""
+            if not (best and Path(best).is_file()):
+                best, best_t = "", 0
+                try:
+                    for f in Path(d.get("path", "")).iterdir():
+                        if f.suffix.lower() not in (".mp4", ".mkv", ".webm"):
+                            continue
+                        if re.search(r"\.f\d+\.[a-z0-9]+$", f.name, re.I):
+                            continue
                         t = f.stat().st_mtime
                         if t > best_t:
-                            best, best_t = f, t
+                            best, best_t = str(f), t
+                except OSError:
+                    pass
                 if best:
-                    d["file"] = str(best)
+                    d["file"] = best
                     self.rows[iid] = d
-            except OSError:
-                pass
         try:
             vals = list(self.queue.item(iid, "values"))
             vals[1] = "100%" if ok else vals[1]

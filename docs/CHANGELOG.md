@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2 — 2026-12-08
+
+Windows 专项修复（主程序同步改进）。
+
+- 修复 aria2c 的 `--ca-certificate` 路径含空格时被 shlex 拆成两段、导致 `aria2c exited with code 1` 的问题（安装目录如 `D:\InvoVault for windows`）。
+- 修复同名 mp4 被播放器/资源管理器占用时 aria2c 报 `exited with code 16`：自动换用带视频 ID 的唯一文件名重试，仍失败则退回内置下载器。
+- Windows 包内置 ffmpeg/ffprobe，1080p 下载后自动合并成单文件 mp4，不再要求用户另装 ffmpeg。
+- 修复“进程退出 0 但没生成成品”仍显示完成、甚至把分离的 `.m4a` 音轨当结果的问题；现在只认合并后的 mp4/mkv/webm。
+- 完整下载日志写入 `%APPDATA%\VideoDownloader\last-download.log`，错误提示直接给出日志路径。
+- Windows 冻结版不再把 `vendor/yt_dlp` 插入 `sys.path`，改用 PyInstaller 收集的 pip yt-dlp，避免 `ModuleNotFoundError: optparse`。
+- CI：安装 yt-dlp、`--collect-all yt_dlp`、下载并打包 ffmpeg、构建后冒烟测试；推送 main 也会产出 artifact。
+
 ## 1.0.1 — 2026-12-08
 
 macOS 专项更新，Windows 版仍为 1.0.0。

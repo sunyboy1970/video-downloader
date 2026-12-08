@@ -3,6 +3,8 @@ name: Build Windows exe
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
@@ -25,32 +27,64 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pyinstaller pillow
+          python -m pip install pyinstaller pillow yt-dlp
+
+      - name: Download and stage ffmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe -L --retry 3 --retry-delay 2 -o ffmpeg.zip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg -Force
+          $ff = Get-ChildItem ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $fp = Get-ChildItem ffmpeg -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if (-not $ff -or -not $fp) { throw "ffmpeg/ffprobe not found in archive" }
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item $ff.FullName bin/ffmpeg.exe -Force
+          Copy-Item $fp.FullName bin/ffprobe.exe -Force
+          $lic = Get-ChildItem ffmpeg -Recurse -Filter LICENSE | Select-Object -First 1
+          if ($lic) {
+            Copy-Item $lic.FullName bin/ffmpeg-LICENSE.txt -Force
+          } else {
+            "FFmpeg (GPL) - https://ffmpeg.org/legal.html" | Set-Content -Encoding utf8 bin/ffmpeg-LICENSE.txt
+          }
+          & bin/ffmpeg.exe -version | Select-Object -First 1
 
       - name: Build with PyInstaller
         shell: pwsh
         run: |
           pyinstaller --noconfirm --clean --windowed --name 视频下载器 `
-            --add-data "vendor;vendor" `
+            --collect-all yt_dlp `
+            --hidden-import optparse `
             --add-binary "bin/aria2c.exe;bin" `
             --add-data "bin/cacert.pem;bin" `
+            --add-binary "bin/ffmpeg.exe;bin" `
+            --add-binary "bin/ffprobe.exe;bin" `
+            --add-data "bin/ffmpeg-LICENSE.txt;bin" `
             downloader_gui.py
+
+      - name: Smoke test yt-dlp entry
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/视频下载器/_internal/bin/ffmpeg.exe")) {
+            throw "bundled ffmpeg missing"
+          }
+          python -c "import subprocess,sys; exe=r'dist\视频下载器\视频下载器.exe'; r=subprocess.run([exe,'--ytdlp','--version'], capture_output=True, timeout=120); print('SMOKE_EXIT', r.returncode); sys.exit(r.returncode)"
 
       - name: Zip portable folder
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/视频下载器/*" -DestinationPath "dist/video-downloader-1.0.0-windows.zip"
+          Compress-Archive -Path "dist/视频下载器" -DestinationPath "dist/video-downloader-1.0.2-windows.zip" -Force
           Get-ChildItem dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: video-downloader-windows
-          path: dist/video-downloader-1.0.0-windows.zip
+          path: dist/video-downloader-1.0.2-windows.zip
 
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/video-downloader-1.0.0-windows.zip
+          files: dist/video-downloader-1.0.2-windows.zip
           generate_release_notes: true

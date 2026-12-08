@@ -32,7 +32,10 @@
 - 用途：合并音视频、内嵌字幕。
 - 源码：https://ffmpeg.org/download.html
 
-macOS 安装包内可能内置 FFmpeg 静态构建。若重新分发，请遵守对应构建的许可证，并提供源码获取方式。
+- Windows 1.0.2 起在 `bin/ffmpeg.exe` / `bin/ffprobe.exe` 内置 gyan.dev 的 essentials 构建（GPLv3），许可证随包放在 `bin/ffmpeg-LICENSE.txt`。
+- macOS 安装包内可能内置 FFmpeg 静态构建。
+
+若重新分发，请遵守对应构建的许可证，并提供源码获取方式（FFmpeg 源码：https://ffmpeg.org/download.html）。
 
 ## Pillow
 

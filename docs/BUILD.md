@@ -3,8 +3,8 @@
 ## 通用要求
 
 - Python 3.10+
-- 源码运行或打包时，`vendor/yt_dlp` 必须与 `downloader_gui.py` 在同一项目根目录。
-- 程序会优先加载 `vendor/yt_dlp`；没有时才使用 `python -m yt_dlp`。
+- 源码运行可使用仓库自带的 `vendor/yt_dlp`（没有时回退到系统 `yt-dlp`）。
+- Windows 打包版由 PyInstaller 直接收集 pip 安装的 yt-dlp；打包机需要 `ffmpeg`/`ffprobe`（合并视频+音频）和 `aria2c`。
 
 ## Windows
 
@@ -19,23 +19,30 @@ python downloader_gui.py
 ### 打包为便携目录
 
 ```bat
-py -m pip install pyinstaller pillow
+py -m pip install pyinstaller pillow yt-dlp
+:: 把 ffmpeg.exe、ffprobe.exe 放进 bin\（本地打包时准备，不提交进 git）
 py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
-  --add-data "vendor;vendor" ^
+  --collect-all yt_dlp ^
+  --hidden-import optparse ^
   --add-binary "bin/aria2c.exe;bin" ^
+  --add-binary "bin/ffmpeg.exe;bin" ^
+  --add-binary "bin/ffprobe.exe;bin" ^
   --add-data "bin/cacert.pem;bin" ^
+  --add-data "bin/ffmpeg-LICENSE.txt;bin" ^
   downloader_gui.py
 ```
 
 输出：`dist\视频下载器\`。
 
-也可以直接用 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 `Build Windows exe` workflow），Actions 会在 Windows runner 上打包，并把 `video-downloader-1.0.0-windows.zip` 附加到对应 Release。
+也可以直接用 GitHub Actions 自动构建：推送 `v*` 标签（或手动运行 `Build Windows exe` workflow），Actions 会自动下载 ffmpeg、打包，并把 `video-downloader-1.0.2-windows.zip` 附加到对应 Release。
 
 说明：
 
 - PyInstaller 不能跨平台，Windows exe 必须在 Windows 上构建。
-- `bin/aria2c.exe` 是可选的；删掉也能运行，只是没有多连接加速。
-- 若不需要 aria2c，可去掉对应的 `--add-binary`。
+- 1080p 是分离的视频流+音频流，**必须有 ffmpeg 才能合并**；打包版已内置，源码模式需自行安装或在设置里指定 `ffmpeg_dir`。
+- `bin/ffmpeg.exe`、`bin/ffprobe.exe` 不提交进 git（体积大）；CI 从 gyan.dev 下载，本地打包自行放入。
+- `bin/aria2c.exe` 可选；删掉也能运行，只是没有多连接加速。
+- `--collect-all yt_dlp` 和 `--hidden-import optparse` 是 Windows 打包必需，避免 `No module named 'optparse'`。
 
 ## macOS
 
@@ -110,7 +117,8 @@ productbuild --distribution distribution.xml \
 
 - [ ] `python -m py_compile downloader_gui.py`
 - [ ] 源码模式能启动，能解析一个测试链接
-- [ ] `vendor/yt_dlp/version.py` 版本符合预期
+- [ ] 源码模式 `vendor/yt_dlp/version.py` 版本符合预期；Windows 打包版 `视频下载器.exe --ytdlp --version` 正常
+- [ ] Windows 包的 `_internal\bin` 内含 `ffmpeg.exe`、`ffprobe.exe`、`aria2c.exe`
 - [ ] 不把 `config.json`、cookies、日志、`dist/`、`build/` 提交进仓库
 - [ ] macOS pkg 内的 App 通过 `codesign --verify --deep --strict`
 - [ ] Release 附件包含 pkg / zip / Windows exe zip
