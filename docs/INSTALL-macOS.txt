@@ -28,3 +28,22 @@
 六、说明
   本安装包未使用 Apple Developer ID 签名/公证，属于本地构建版本，
   因此首次打开需要右键“打开”或在隐私与安全性中放行。
+
+七、安装后 Launchpad 找不到 App
+  macOS Installer 可能把 App “重定位”到系统里已存在的同 bundle id 旧副本，
+  例如源码构建目录下的 dist/视频下载器.app，而不是 /Applications。
+  处理办法：
+
+    # 删除旧副本（替换成你的实际路径）
+    sudo rm -rf "/你的旧构建目录/dist/视频下载器.app"
+
+    # 清掉旧安装记录后重新安装
+    sudo pkgutil --forget com.agatha.videodownloader
+    sudo installer -pkg ~/Downloads/video-downloader-1.0.0-macOS.pkg -target /
+
+    # 刷新 Launchpad
+    defaults write com.apple.dock ResetLaunchPad -bool true
+    killall Dock
+
+  也可以直接把旧目录里能正常运行的 App 移到 /Applications。
+  修复版 pkg 已禁用 bundle 重定位。

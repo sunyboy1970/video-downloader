@@ -73,8 +73,23 @@ python3 downloader_gui.py
 mkdir -p pkg-root/Applications
 ditto "dist/视频下载器.app" "pkg-root/Applications/视频下载器.app"
 
-# 2. 组件包
+# 2. 组件包（必须禁用 relocation，否则 Installer 会把 App 装到旧副本位置）
+cat > component.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>BundleIsRelocatable</key><false/>
+    <key>BundleIsVersionChecked</key><false/>
+    <key>BundleOverwriteAction</key><string>upgrade</string>
+    <key>RootRelativeBundlePath</key><string>Applications/视频下载器.app</string>
+  </dict>
+</array>
+PLIST
+
 pkgbuild --root pkg-root \
+  --component-plist component.plist \
   --identifier com.agatha.videodownloader \
   --version 1.0.0 \
   --install-location / \
@@ -86,6 +101,8 @@ productbuild --distribution distribution.xml \
   --package-path . \
   video-downloader-1.0.0-macOS.pkg
 ```
+
+构建后可用 `pkgutil --expand` 检查组件 `PackageInfo`，确认没有 `<relocate>` 条目。
 
 未使用 Apple Developer ID 签名/公证的 pkg，在别的 Mac 上首次打开会被 Gatekeeper 拦截，需要右键“打开”或在“隐私与安全性”里放行。
 

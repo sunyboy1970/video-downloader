@@ -105,6 +105,9 @@ py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
 
 当前 pkg 是 **Intel x86_64** 版本。Apple Silicon（M 系列）首次运行会提示安装 **Rosetta 2**，点“安装”即可。
 
+> **安装后 Launchpad 找不到 App？**
+> 先检查 `/Applications/视频下载器.app`。macOS Installer 有一个“重定位”机制：如果系统里已有同 bundle id 的旧副本（例如之前从源码构建目录运行过 `dist/视频下载器.app`），它会把新版本装到旧位置。删除旧副本后重新安装即可；修复版 pkg 已禁用重定位。详见 [macOS 安装说明](docs/INSTALL-macOS.txt)。
+
 ### 方案 B：源码运行
 
 需要 macOS 11+、Python 3.10+（必须带 Tkinter）：
