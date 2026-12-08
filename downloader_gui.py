@@ -138,7 +138,11 @@ def find_ffmpeg(cfg):
 
 def find_aria2c():
     """aria2c 是可选的加速器；macOS 上同样支持（brew install aria2）。"""
-    for d in (RES_DIR / "bin", SCRIPT_DIR / "bin", RES_DIR, SCRIPT_DIR):
+    dirs = [RES_DIR / "bin", SCRIPT_DIR / "bin", RES_DIR, SCRIPT_DIR]
+    if IS_MAC:
+        # .app 从 Finder 启动时通常没有 Homebrew 的 PATH，额外探测常见位置
+        dirs += [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin")]
+    for d in dirs:
         for n in (["aria2c.exe"] if IS_WIN else ["aria2c"]):
             f = d / n
             if f.is_file():

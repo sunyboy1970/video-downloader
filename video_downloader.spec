@@ -9,7 +9,7 @@ hiddenimports = collect_submodules("yt_dlp")
 
 # build_mac.command 会把 ffmpeg 放进 build_bin/
 binaries = []
-for _name in ("ffmpeg", "ffprobe"):
+for _name in ("ffmpeg", "ffprobe", "aria2c"):
     _p = os.path.join("build_bin", _name)
     if os.path.isfile(_p):
         binaries.append((_p, "bin"))
@@ -67,8 +67,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "视频下载器",
         "CFBundleDisplayName": "视频下载器",
-        "CFBundleShortVersionString": "1.0.0",
-        "CFBundleVersion": "1.0.0",
+        "CFBundleShortVersionString": "1.0.1",
+        "CFBundleVersion": "1.0.1",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "11.0",
         "LSApplicationCategoryType": "public.app-category.utilities",

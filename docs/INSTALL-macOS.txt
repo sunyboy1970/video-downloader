@@ -1,7 +1,7 @@
-视频下载器 1.0.0 · macOS 安装说明
+视频下载器 1.0.1 · macOS 安装说明
 
 一、安装
-  1. 双击“video-downloader-1.0.0-macOS.pkg”。
+  1. 双击“video-downloader-1.0.1-macOS.pkg”。
   2. 按 Installer 提示继续，安装到“应用程序”。
 
 二、首次打开
@@ -17,19 +17,23 @@
   在 App 的“设置 → 代理地址”里改成你实际使用的端口；
   B 站默认直连，需要时勾选“B 站也走代理”。
 
-四、系统要求
+四、下载加速
+  本版已内置 aria2c 1.37.0，默认使用 16 连接分片下载。
+  如果内置文件意外缺失，App 也会自动查找 Homebrew 的 aria2c。
+
+五、系统要求
   macOS 11 或更高。
   本包为 Intel（x86_64）版本；Apple Silicon 通过 Rosetta 2 运行。
 
-五、卸载
+六、卸载
   把“应用程序/视频下载器.app”拖到废纸篓即可。
   配置目录：~/Library/Application Support/VideoDownloader
 
-六、说明
+七、说明
   本安装包未使用 Apple Developer ID 签名/公证，属于本地构建版本，
   因此首次打开需要右键“打开”或在隐私与安全性中放行。
 
-七、安装后 Launchpad 找不到 App
+八、安装后 Launchpad 找不到 App
   macOS Installer 可能把 App “重定位”到系统里已存在的同 bundle id 旧副本，
   例如源码构建目录下的 dist/视频下载器.app，而不是 /Applications。
   处理办法：
@@ -39,7 +43,7 @@
 
     # 清掉旧安装记录后重新安装
     sudo pkgutil --forget com.agatha.videodownloader
-    sudo installer -pkg ~/Downloads/video-downloader-1.0.0-macOS.pkg -target /
+    sudo installer -pkg ~/Downloads/video-downloader-1.0.1-macOS.pkg -target /
 
     # 刷新 Launchpad
     defaults write com.apple.dock ResetLaunchPad -bool true

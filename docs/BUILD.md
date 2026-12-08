@@ -57,7 +57,7 @@ python3 downloader_gui.py
 
 1. 创建 `.build-venv`；
 2. 安装 `pyinstaller`、`pillow`；
-3. 查找系统 ffmpeg，或下载 imageio-ffmpeg 的静态版到 `build_bin/`；
+3. 查找系统 ffmpeg，或下载 imageio-ffmpeg 的静态版到 `build_bin/`；同时把 `vendor/aria2c` 复制到 `build_bin/`；
 4. 生成图标；
 5. 用 `video_downloader.spec` 打包；
 6. 做 ad-hoc 签名并清理隔离属性。
@@ -91,7 +91,7 @@ PLIST
 pkgbuild --root pkg-root \
   --component-plist component.plist \
   --identifier com.agatha.videodownloader \
-  --version 1.0.0 \
+  --version 1.0.1 \
   --install-location / \
   视频下载器-component.pkg
 
@@ -99,7 +99,7 @@ pkgbuild --root pkg-root \
 productbuild --distribution distribution.xml \
   --resources resources \
   --package-path . \
-  video-downloader-1.0.0-macOS.pkg
+  video-downloader-1.0.1-macOS.pkg
 ```
 
 构建后可用 `pkgutil --expand` 检查组件 `PackageInfo`，确认没有 `<relocate>` 条目。

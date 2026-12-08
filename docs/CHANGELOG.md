@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 — 2026-12-08
+
+macOS 专项更新，Windows 版仍为 1.0.0。
+
+- macOS 包内置 aria2c 1.37.0（官方源码、AppleTLS、仅依赖系统库），默认启用 16 连接分片下载，解决 YouTube 单连接限速导致的忽快忽慢。
+- 保留 `find_aria2c()` 的 Homebrew 路径探测（`/opt/homebrew/bin`、`/usr/local/bin`、`/opt/local/bin`），内置文件缺失时仍可回退系统 aria2c。
+- 保留 1.0.0 安装包，便于回滚对比。
+- 修复 `build_mac.command` 中 `$PY（` 被 bash 当成变量名导致 `unbound variable` 的问题。
+
 ## 1.0.0 — 2026-12-08
 
 首个公开版本。

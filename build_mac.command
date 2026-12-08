@@ -26,7 +26,7 @@ done
 [ -n "$PY" ] || die "没有找到 Python 3。请先安装 https://www.python.org/downloads/macos/"
 "$PY" -c "import tkinter" >/dev/null 2>&1 \
   || die "这个 Python 缺少 Tkinter。请安装 python.org 正式版，或 brew install python-tk"
-echo "使用：$PY（$("$PY" -c 'import sys; print(sys.version.split()[0])')）"
+echo "使用：${PY}（$("$PY" -c 'import sys; print(sys.version.split()[0])')）"
 
 # 2) 打包用虚拟环境
 say "准备打包环境"
@@ -59,6 +59,17 @@ print("已内置：", src)
 PY
 fi
 chmod +x build_bin/ffmpeg 2>/dev/null || true
+
+# 3.1) aria2c：随仓库携带官方 1.37.0 macOS 构建，用于多连接加速
+say "准备 aria2c"
+if [ -f vendor/aria2c ]; then
+  cp vendor/aria2c build_bin/aria2c
+  chmod +x build_bin/aria2c
+  codesign --force --sign - build_bin/aria2c >/dev/null 2>&1 || true
+  echo "已内置 aria2c：$PWD/vendor/aria2c"
+else
+  echo "⚠️  没有 vendor/aria2c，macOS 版将退回单连接下载"
+fi
 
 # 4) 图标（失败不影响打包）
 say "生成图标"

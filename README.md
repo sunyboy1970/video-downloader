@@ -16,7 +16,7 @@
 - **1080P 优先 H.264**：兼容老电视、播放器和手机；1440P/4K 会按 YouTube 实际编码选择 VP9/AV1。
 - **断点续传**：网络中断后保留 `.part`，再点一次接着下。
 - **代理可配**：YouTube 可走代理，B站默认直连；两个站点可使用不同的 cookies。
-- **aria2c 加速**：Windows 自带 `bin/aria2c.exe`；macOS 检测到 `aria2c` 时自动使用。
+- **aria2c 加速**：Windows 自带 `bin/aria2c.exe`；macOS 1.0.1 起在 `Contents/Frameworks/bin/aria2c` 内置官方 1.37.0，自动启用多连接。
 - **错误行内提示**：解析/下载失败直接在界面显示中文原因，不弹模态窗。
 - **完全独立**：`vendor/yt_dlp` 随项目携带，不依赖系统里安装的 yt-dlp。
 
@@ -26,8 +26,8 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS | `video-downloader-1.0.0-macOS.pkg` | 双击安装到“应用程序”（Intel 版，Apple Silicon 走 Rosetta 2） |
-| macOS | `video-downloader-1.0.0-macOS.zip` | 含 pkg + 安装说明，方便转发 |
+| macOS | `video-downloader-1.0.1-macOS.pkg` | 双击安装到“应用程序”（内置 aria2c 多连接，Intel 版，Apple Silicon 走 Rosetta 2） |
+| macOS | `video-downloader-1.0.1-macOS.zip` | 含 pkg + 安装说明，方便转发 |
 | Windows | `video-downloader-1.0.0-windows.zip` | 免安装 exe，解压后双击 `视频下载器.exe`（GitHub Actions 构建） |
 
 > Windows exe 未做代码签名，首次运行可能被 SmartScreen 拦截：点“更多信息 → 仍要运行”。
@@ -99,7 +99,7 @@ py -m PyInstaller --noconfirm --clean --windowed --name 视频下载器 ^
 
 ### 方案 A：安装包（推荐给普通用户）
 
-1. 从 [Releases](../../releases/latest) 下载 `video-downloader-1.0.0-macOS.pkg`；
+1. 从 [Releases](../../releases/latest) 下载 `video-downloader-1.0.1-macOS.pkg`；
 2. 双击安装，默认装到 `/Applications`；
 3. 首次打开若提示“无法验证开发者”：右键 App → **打开** → 再点“打开”。
 
@@ -193,6 +193,7 @@ video-downloader/
 ├─ make_icon.py             # 生成 AppIcon.png / .icns
 ├─ requirements.txt         # 运行依赖
 ├─ vendor/yt_dlp/           # 随包携带的 yt-dlp
+├─ vendor/aria2c            # macOS 内置 aria2c 1.37.0
 ├─ bin/
 │  ├─ aria2c.exe            # Windows 可选加速器
 │  └─ cacert.pem            # aria2c 证书

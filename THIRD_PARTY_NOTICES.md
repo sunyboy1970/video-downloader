@@ -14,12 +14,16 @@
 ## aria2 / aria2c
 
 - 项目：https://github.com/aria2/aria2
+- 版本：1.37.0
 - 许可证：GNU General Public License v2.0
-- 用途：Windows 下的多连接下载加速（可选）。
-- 源码：https://github.com/aria2/aria2
-- 许可证全文：https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+- 用途：多连接下载加速（Windows 与 macOS 均内置）。
+- 源码：https://github.com/aria2/aria2/releases/tag/release-1.37.0
+- 许可证全文：`vendor/aria2c-COPYING`，或 https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
 
-`bin/aria2c.exe` 是 Windows 版可执行文件。若重新分发包含该文件的安装包，请遵守 GPL-2.0，并提供对应源码获取方式。
+- `bin/aria2c.exe`：Windows 版可执行文件。
+- `vendor/aria2c`：macOS x86_64 版，使用官方 1.37.0 源码、AppleTLS、精简依赖构建，仅链接 macOS 系统库（libz / Security / CoreFoundation / libc++），不依赖 Homebrew 动态库。构建参数见 `vendor/aria2c-BUILD.txt`。
+
+若重新分发包含这些文件的安装包，请遵守 GPL-2.0，并提供对应源码获取方式。修改/重新编译后的二进制仍需以 GPL-2.0 分发。
 
 ## FFmpeg
 
