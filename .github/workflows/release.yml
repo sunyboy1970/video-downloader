@@ -181,9 +181,9 @@ jobs:
       - name: Smoke test .deb contents and bundled tools
         run: |
           set -e
-          dpkg-deb -I "dist/plume-${APP_VERSION}_amd64.deb"
+          dpkg-deb -I "dist/plume_${APP_VERSION}_amd64.deb"
           rm -rf /tmp/plume-deb && mkdir -p /tmp/plume-deb
-          dpkg-deb -x "dist/plume-${APP_VERSION}_amd64.deb" /tmp/plume-deb
+          dpkg-deb -x "dist/plume_${APP_VERSION}_amd64.deb" /tmp/plume-deb
           test -x /tmp/plume-deb/opt/plume/Plume
           test -L /tmp/plume-deb/usr/bin/plume
           /tmp/plume-deb/opt/plume/Plume --ytdlp --version
