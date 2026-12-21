@@ -27,12 +27,11 @@ if [ -z "$PY" ]; then
     /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 \
     /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 \
     /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 \
-    /Library/Frameworks/Python.framework/Versions/3.10/bin/python3 \
-    python3.13 python3.12 python3.11 python3.10 python3; do
+    python3.13 python3.12 python3.11 python3; do
     if command -v "$c" >/dev/null 2>&1 || [ -x "$c" ]; then PY="$c"; break; fi
   done
 fi
-[ -n "$PY" ] || die "没有找到 Python 3。请先安装 https://www.python.org/downloads/macos/"
+[ -n "$PY" ] || die "没有找到 Python 3.11+。请先安装 https://www.python.org/downloads/macos/"
 "$PY" -c "import tkinter" >/dev/null 2>&1 \
   || die "这个 Python 缺少 Tkinter。请安装 python.org 正式版，或 brew install python-tk"
 echo "使用：${PY}（$("$PY" -c 'import sys; print(sys.version.split()[0])')）"

@@ -23,13 +23,13 @@ command -v curl >/dev/null 2>&1 || die "缺少 curl（sudo apt install curl）"
 # 1) 找一个带 Tkinter 的 Python 3
 PY="${PYTHON:-}"
 if [ -z "$PY" ]; then
-  for c in python3.13 python3.12 python3.11 python3.10 python3; do
+  for c in python3.13 python3.12 python3.11 python3; do
     if command -v "$c" >/dev/null 2>&1 && "$c" -c "import tkinter" >/dev/null 2>&1; then
       PY="$c"; break
     fi
   done
 fi
-[ -n "$PY" ] || die "没有找到带 Tkinter 的 Python 3（Ubuntu: sudo apt install python3 python3-tk python3-venv）"
+[ -n "$PY" ] || die "没有找到带 Tkinter 的 Python 3.11+（Ubuntu 22.04 可装 python3.12 python3.12-venv python3.12-tk）"
 "$PY" -c "import tkinter" >/dev/null 2>&1 || die "$PY 缺少 Tkinter（Ubuntu: sudo apt install python3-tk）"
 echo "使用：${PY}（$("$PY" -c 'import sys; print(sys.version.split()[0])')）"
 
