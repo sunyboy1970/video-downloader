@@ -1,15 +1,14 @@
 name: Build Windows exe
 
+# 仅 CI / 手动构建，不创建 Release；正式发布由 release.yml 统一完成。
 on:
   workflow_dispatch:
   push:
     branches:
       - main
-    tags:
-      - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -27,7 +26,7 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pyinstaller pillow yt-dlp
+          python -m pip install pyinstaller pillow "yt-dlp[default]>=2026.12.12"
 
       - name: Download and stage ffmpeg
         shell: pwsh
@@ -49,6 +48,19 @@ jobs:
           }
           & bin/ffmpeg.exe -version | Select-Object -First 1
 
+      - name: Download and stage Deno
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "v2.9.9"
+          curl.exe -L --retry 3 --retry-delay 2 -o deno.zip "https://dl.deno.land/release/$ver/deno-x86_64-pc-windows-msvc.zip"
+          Expand-Archive deno.zip -DestinationPath deno -Force
+          $d = Get-ChildItem deno -Recurse -Filter deno.exe | Select-Object -First 1
+          if (-not $d) { throw "deno.exe not found in archive" }
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item $d.FullName bin/deno.exe -Force
+          & bin/deno.exe --version | Select-Object -First 1
+
       - name: Build with PyInstaller
         shell: pwsh
         run: |
@@ -56,8 +68,10 @@ jobs:
           pyinstaller --noconfirm --clean --windowed --name Plume `
             --icon AppIcon.ico `
             --collect-all yt_dlp `
+            --collect-all yt_dlp_ejs `
             --hidden-import optparse `
             --add-binary "bin/aria2c.exe;bin" `
+            --add-binary "bin/deno.exe;bin" `
             --add-data "bin/cacert.pem;bin" `
             --add-binary "bin/ffmpeg.exe;bin" `
             --add-binary "bin/ffprobe.exe;bin" `
@@ -65,38 +79,26 @@ jobs:
             --add-data "AppIcon.ico;." `
             downloader_gui.py
 
-      - name: Smoke test yt-dlp entry
+      - name: Smoke test bundled tools and yt-dlp entry
         shell: pwsh
         run: |
           if (-not (Test-Path "dist/Plume/_internal/bin/ffmpeg.exe")) {
             throw "bundled ffmpeg missing"
           }
-          python -c "import subprocess,sys; exe=r'dist\Plume\Plume.exe'; r=subprocess.run([exe,'--ytdlp','--version'], capture_output=True, timeout=120); print('SMOKE_EXIT', r.returncode); sys.exit(r.returncode)"
+          if (-not (Test-Path "dist/Plume/_internal/bin/deno.exe")) {
+            throw "bundled deno missing"
+          }
+          & "dist/Plume/_internal/bin/deno.exe" --version | Select-Object -First 1
+          python -c "import subprocess,sys; exe=r'dist\Plume\Plume.exe'; r=subprocess.run([exe,'--ytdlp','--version'], capture_output=True, timeout=120); print('SMOKE_EXIT', r.returncode); print(r.stdout.decode(errors='replace').strip()); sys.exit(r.returncode)"
 
       - name: Zip portable folder
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.1.0-windows.zip" -Force
+          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.2.0-windows.zip" -Force
           Get-ChildItem dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: plume-windows
-          path: dist/plume-1.1.0-windows.zip
-
-      - name: Attach to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "Plume 1.1.0 · Windows"
-          body: |
-            ## Plume 1.1.0 · Windows 便携版
-
-            Windows 版正式更名为 **Plume**，采用新图标；下载与合并逻辑与 1.0.2 一致。
-
-            - 解压整个 `Plume` 文件夹后双击 `Plume.exe`；`_internal` 必须一起保留。
-            - 配置仍使用 `%APPDATA%\VideoDownloader`，从 1.0.2 升级不会丢设置。
-            - 未做代码签名；首次运行如遇 SmartScreen，选“更多信息 → 仍要运行”。
-            - macOS 包暂时保持 1.0.1，本次未重建。
-          files: dist/plume-1.1.0-windows.zip
+          path: dist/plume-1.2.0-windows.zip

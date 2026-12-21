@@ -1,13 +1,14 @@
-视频下载器 1.0.1 · macOS 安装说明
+Plume 1.2.0 · macOS 安装说明（Intel x86_64）
 
 一、安装
-  1. 双击“video-downloader-1.0.1-macOS.pkg”。
-  2. 按 Installer 提示继续，安装到“应用程序”。
+  1. 解压 plume-1.2.0-macos-x64.zip，得到 Plume.app。
+  2. 把 Plume.app 拖到“应用程序”文件夹。
 
 二、首次打开
-  如果提示“无法验证开发者”：
-    - 右键点“视频下载器”App → 打开 → 再点“打开”；
-    - 或到“系统设置 → 隐私与安全性”，点“仍要打开”。
+  如果提示“无法打开，因为无法验证开发者”：
+    - 右键点 Plume.app → 打开 → 再点“打开”；
+    - 或到“系统设置 → 隐私与安全性”，点“仍要打开”；
+    - 或在终端执行：xattr -cr /Applications/Plume.app
   如果提示安装 Rosetta 2（Apple Silicon）：
     - 点“安装”，等待完成后再打开 App。
 
@@ -17,37 +18,22 @@
   在 App 的“设置 → 代理地址”里改成你实际使用的端口；
   B 站默认直连，需要时勾选“B 站也走代理”。
 
-四、下载加速
-  本版已内置 aria2c 1.37.0，默认使用 16 连接分片下载。
-  如果内置文件意外缺失，App 也会自动查找 Homebrew 的 aria2c。
+四、内置组件
+  本版已内置：
+    - ffmpeg / ffprobe：合并高清音视频、内嵌字幕
+    - aria2c 1.37.0：16 连接分片下载加速
+    - Deno v2.9.9：解析 YouTube JS challenge（1440P/4K 需要）
+  如果 aria2c 内置文件意外缺失，App 也会自动查找 Homebrew 的 aria2c。
 
 五、系统要求
   macOS 11 或更高。
   本包为 Intel（x86_64）版本；Apple Silicon 通过 Rosetta 2 运行。
 
 六、卸载
-  把“应用程序/视频下载器.app”拖到废纸篓即可。
+  把“应用程序/Plume.app”拖到废纸篓即可。
   配置目录：~/Library/Application Support/VideoDownloader
+  （沿用旧版本目录，升级不会丢失代理、cookies 等设置。）
 
 七、说明
-  本安装包未使用 Apple Developer ID 签名/公证，属于本地构建版本，
+  本安装包未使用 Apple Developer ID 签名/公证，
   因此首次打开需要右键“打开”或在隐私与安全性中放行。
-
-八、安装后 Launchpad 找不到 App
-  macOS Installer 可能把 App “重定位”到系统里已存在的同 bundle id 旧副本，
-  例如源码构建目录下的 dist/视频下载器.app，而不是 /Applications。
-  处理办法：
-
-    # 删除旧副本（替换成你的实际路径）
-    sudo rm -rf "/你的旧构建目录/dist/视频下载器.app"
-
-    # 清掉旧安装记录后重新安装
-    sudo pkgutil --forget com.agatha.videodownloader
-    sudo installer -pkg ~/Downloads/video-downloader-1.0.1-macOS.pkg -target /
-
-    # 刷新 Launchpad
-    defaults write com.apple.dock ResetLaunchPad -bool true
-    killall Dock
-
-  也可以直接把旧目录里能正常运行的 App 移到 /Applications。
-  修复版 pkg 已禁用 bundle 重定位。

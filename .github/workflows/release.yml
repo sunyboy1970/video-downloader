@@ -1,0 +1,253 @@
+name: Release Plume (Windows / macOS / Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（如 v1.2.0，必须已存在）"
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  APP_VERSION: "1.2.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller pillow "yt-dlp[default]>=2026.12.12"
+
+      - name: Download and stage ffmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe -L --retry 3 --retry-delay 2 -o ffmpeg.zip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg -Force
+          $ff = Get-ChildItem ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $fp = Get-ChildItem ffmpeg -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if (-not $ff -or -not $fp) { throw "ffmpeg/ffprobe not found in archive" }
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item $ff.FullName bin/ffmpeg.exe -Force
+          Copy-Item $fp.FullName bin/ffprobe.exe -Force
+          $lic = Get-ChildItem ffmpeg -Recurse -Filter LICENSE | Select-Object -First 1
+          if ($lic) {
+            Copy-Item $lic.FullName bin/ffmpeg-LICENSE.txt -Force
+          } else {
+            "FFmpeg (GPL) - https://ffmpeg.org/legal.html" | Set-Content -Encoding utf8 bin/ffmpeg-LICENSE.txt
+          }
+          & bin/ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Download and stage Deno
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "v2.9.9"
+          curl.exe -L --retry 3 --retry-delay 2 -o deno.zip "https://dl.deno.land/release/$ver/deno-x86_64-pc-windows-msvc.zip"
+          Expand-Archive deno.zip -DestinationPath deno -Force
+          $d = Get-ChildItem deno -Recurse -Filter deno.exe | Select-Object -First 1
+          if (-not $d) { throw "deno.exe not found in archive" }
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item $d.FullName bin/deno.exe -Force
+          & bin/deno.exe --version | Select-Object -First 1
+
+      - name: Build with PyInstaller
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "AppIcon.ico")) { throw "AppIcon.ico missing" }
+          pyinstaller --noconfirm --clean --windowed --name Plume `
+            --icon AppIcon.ico `
+            --collect-all yt_dlp `
+            --collect-all yt_dlp_ejs `
+            --hidden-import optparse `
+            --add-binary "bin/aria2c.exe;bin" `
+            --add-binary "bin/deno.exe;bin" `
+            --add-data "bin/cacert.pem;bin" `
+            --add-binary "bin/ffmpeg.exe;bin" `
+            --add-binary "bin/ffprobe.exe;bin" `
+            --add-data "bin/ffmpeg-LICENSE.txt;bin" `
+            --add-data "AppIcon.ico;." `
+            downloader_gui.py
+
+      - name: Smoke test bundled tools and yt-dlp entry
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/Plume/_internal/bin/ffmpeg.exe")) {
+            throw "bundled ffmpeg missing"
+          }
+          if (-not (Test-Path "dist/Plume/_internal/bin/deno.exe")) {
+            throw "bundled deno missing"
+          }
+          & "dist/Plume/_internal/bin/deno.exe" --version | Select-Object -First 1
+          python -c "import subprocess,sys; exe=r'dist\Plume\Plume.exe'; r=subprocess.run([exe,'--ytdlp','--version'], capture_output=True, timeout=120); print('SMOKE_EXIT', r.returncode); print(r.stdout.decode(errors='replace').strip()); sys.exit(r.returncode)"
+
+      - name: Zip portable folder
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-${{ env.APP_VERSION }}-windows.zip" -Force
+          Get-ChildItem dist
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plume-windows
+          path: dist/plume-${{ env.APP_VERSION }}-windows.zip
+
+  build-macos:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Python with Tk (python.org, Intel x86_64)
+        run: |
+          curl -fL --retry 3 --retry-delay 2 -o python.pkg "https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg"
+          sudo installer -pkg python.pkg -target /
+          /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -c "import tkinter, sys; print(sys.version); print('tk ok')"
+
+      - name: Build Plume.app
+        run: |
+          chmod +x build_mac.command
+          ./build_mac.command
+
+      - name: Smoke test .app and bundled tools
+        run: |
+          set -e
+          test -x "dist/Plume.app/Contents/MacOS/Plume"
+          "dist/Plume.app/Contents/MacOS/Plume" --ytdlp --version
+          DENO="$(find dist/Plume.app -type f -name deno | head -1)"
+          test -n "$DENO"
+          "$DENO" --version | head -1
+          FF="$(find dist/Plume.app -type f -name ffmpeg | head -1)"
+          test -n "$FF"
+          "$FF" -version | head -1
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" dist/Plume.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" dist/Plume.app/Contents/Info.plist
+
+      - name: Zip .app
+        run: |
+          ditto -c -k --keepParent "dist/Plume.app" "dist/plume-${APP_VERSION}-macos-x64.zip"
+          ls -lh dist
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plume-macos
+          path: dist/plume-${{ env.APP_VERSION }}-macos-x64.zip
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-venv python3-tk curl dpkg-dev
+
+      - name: Build .deb
+        run: |
+          chmod +x build_linux_deb.sh
+          ./build_linux_deb.sh
+
+      - name: Smoke test .deb contents and bundled tools
+        run: |
+          set -e
+          dpkg-deb -I "dist/plume-${APP_VERSION}_amd64.deb"
+          rm -rf /tmp/plume-deb && mkdir -p /tmp/plume-deb
+          dpkg-deb -x "dist/plume-${APP_VERSION}_amd64.deb" /tmp/plume-deb
+          test -x /tmp/plume-deb/opt/plume/Plume
+          test -L /tmp/plume-deb/usr/bin/plume
+          /tmp/plume-deb/opt/plume/Plume --ytdlp --version
+          DENO="$(find /tmp/plume-deb/opt/plume -type f -name deno | head -1)"
+          test -n "$DENO"
+          "$DENO" --version | head -1
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plume-linux
+          path: dist/plume-${{ env.APP_VERSION }}_amd64.deb
+
+  release:
+    needs:
+      - build-windows
+      - build-macos
+      - build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Plume ${{ env.APP_VERSION }}"
+          body: |
+            ## Plume ${{ env.APP_VERSION }} · Windows / macOS / Linux
+
+            三个平台统一为 **Plume ${{ env.APP_VERSION }}**，全部内置 Deno。
+
+            ### 下载
+
+            | 平台 | 文件 | 说明 |
+            |---|---|---|
+            | Windows | `plume-${{ env.APP_VERSION }}-windows.zip` | 免安装便携版，解压后双击 `Plume.exe`；内置 ffmpeg、aria2c、Deno |
+            | macOS（Intel） | `plume-${{ env.APP_VERSION }}-macos-x64.zip` | 解压得到 `Plume.app`，拖入“应用程序”；内置 ffmpeg、aria2c、Deno；Apple Silicon 通过 Rosetta 2 运行 |
+            | Linux（amd64） | `plume_${{ env.APP_VERSION }}_amd64.deb` | `sudo apt install ./plume_${{ env.APP_VERSION }}_amd64.deb`；安装到 `/opt/plume`，自动依赖 ffmpeg / aria2 / xdg-utils，内置 Deno |
+
+            ### 本次更新
+
+            - **YouTube 1440P/4K 高清修复**：内置 `yt-dlp-ejs` 与 Deno 解 JS challenge，显式启用可用的 JS 运行时；下载后校验实际分辨率，禁止静默降级到低清晰度。
+            - **三平台同步发布**：Windows、macOS、Linux 均由同一流水线构建并附加到本 Release。
+            - **Linux 正式版**：新增 `.deb` 包、桌面菜单项与图标；打开文件/文件夹改用 `xdg-open`，界面增加 Linux 中文字体回退。
+            - **图标与品牌统一**：三平台统一使用 Plume 图标。
+            - **兼容旧配置**：bundle id 保持 `com.agatha.videodownloader`，配置目录继续使用 `VideoDownloader`，老用户升级不丢设置。
+
+            ### 说明
+
+            - Windows / macOS 包未做代码签名，首次运行如遇拦截请选择“更多信息 → 仍要运行”或右键 → 打开。
+            - 发布包同时附带 `SHA256SUMS.txt` 供校验。
+          files: |
+            artifacts/plume-${{ env.APP_VERSION }}-windows.zip
+            artifacts/plume-${{ env.APP_VERSION }}-macos-x64.zip
+            artifacts/plume_${{ env.APP_VERSION }}_amd64.deb
+            artifacts/SHA256SUMS.txt
+          fail_on_unmatched_files: true

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0 — 2026-12-22
+
+三平台统一发布：Windows、macOS（Intel）、Linux（amd64）。
+
+- **YouTube 1440P/4K 高清修复**：更新 yt-dlp 至 2026.12.12 并内置 `yt-dlp-ejs` 0.9.0，显式启用本机可用的 Deno/Node 等 JS 运行时；下载后校验实际分辨率，禁止静默降级到低清晰度。
+- **三平台内置 Deno**：Windows、macOS、Linux 发布包均打包对应架构的 Deno v2.9.9 单文件可执行程序，开箱即可解析 YouTube JS challenge。
+- **Linux 正式版**：新增 PyInstaller 配置与 `build_linux_deb.sh`，产出 `plume_1.2.0_amd64.deb`，安装到 `/opt/plume`，提供 `plume` 命令、桌面菜单项与图标；系统依赖 `ffmpeg`、`aria2`、`xdg-utils`。`open_path()` / `reveal_path()` 在 Linux 改用 `xdg-open`，并在启动时探测 Linux 中文字体回退。
+- **macOS 同步为 Plume 1.2.0**：`Plume.app` 保留旧 bundle id `com.agatha.videodownloader` 与配置目录 `VideoDownloader`；发布包改为 `plume-1.2.0-macos-x64.zip`，仅提供 Intel x86_64（Apple Silicon 走 Rosetta 2）。
+- **统一图标**：`make_icon.py` 改为从 `assets/PlumeIcon.png` 生成图标，Linux 使用同一图标资源。
+- **统一发布流水线**：新增 `.github/workflows/release.yml`，推送 `v*` 标签时同时构建三平台并附加到同一个 GitHub Release；`build-windows.yml` 改为仅 CI/手动构建，不再监听标签或创建 Release。
+- 配置目录继续沿用 `VideoDownloader`，从 1.1.0 / 1.0.x 升级不丢设置。
+
 ## 1.1.0 — 2026-12-08
 
 Windows 版品牌更新（macOS 包暂时保持 1.0.1，未重新打包）。

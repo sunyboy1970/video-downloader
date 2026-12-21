@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 .venv/
 .build-venv/
+.build-linux-venv/
 
 # 本地配置（含个人路径/cookies）
 config.json
@@ -18,11 +19,14 @@ build_bin/
 *.pkg
 *.dmg
 *.zip
+*.deb
+pkgroot/
 
 # macOS
 .DS_Store
 .AppIcon.iconset/
 AppIcon.icns
+/AppIcon.png
 AppIcon.png.tmp
 
 # Windows

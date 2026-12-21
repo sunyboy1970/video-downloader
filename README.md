@@ -1,12 +1,12 @@
 # Plume · YouTube / B站
 
-一个基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 的桌面视频下载器，支持 **Windows** 和 **macOS**。
+一个基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 的桌面视频下载器，支持 **Windows**、**macOS** 和 **Linux**。
 
-粘贴链接自动解析，只下载当前这一个视频；自动匹配简体中文字幕，1080P 优先 H.264，支持断点续传、代理和 cookies。
+粘贴链接自动解析，只下载当前这一个视频；自动匹配简体中文字幕，1080P 优先 H.264，1440P/4K 通过内置 Deno + yt-dlp-ejs 解析，支持断点续传、代理和 cookies。
 
 > 仅用于下载你有权保存的内容。请遵守 YouTube、B站等网站的服务条款及当地法律。
 
-> **Windows 版已更名为 Plume（v1.1.0）。** macOS 版暂时仍以“视频下载器”1.0.1 发布，后续再同步。
+> **当前版本 v1.2.0**：三个平台统一为 Plume，均内置 Deno。配置目录继续沿用 `VideoDownloader`，老用户升级不丢设置。
 
 ---
 
@@ -16,11 +16,13 @@
 - **只下一个**：频道、合集、播放列表链接会被拦下，避免误拉一堆视频。
 - **简体中文字幕**：优先 `zh-Hans`，回退 `zh-TW` / `zh-Hant`；可外挂 `.srt` 或内嵌。
 - **1080P 优先 H.264**：兼容老电视、播放器和手机；1440P/4K 会按 YouTube 实际编码选择 VP9/AV1。
+- **YouTube 1440P/4K 高清修复**：内置 `yt-dlp-ejs` 与 Deno 解 JS challenge；下载后校验实际分辨率，禁止静默降级到低清晰度。
 - **断点续传**：网络中断后保留 `.part`，再点一次接着下。
 - **代理可配**：YouTube 可走代理，B站默认直连；两个站点可使用不同的 cookies。
-- **aria2c 加速**：Windows 自带 `bin/aria2c.exe`；macOS 1.0.1 起在 `Contents/Frameworks/bin/aria2c` 内置官方 1.37.0，自动启用多连接。
+- **aria2c 加速**：Windows、macOS 内置 aria2c 1.37.0；Linux 使用系统 aria2 包，自动启用多连接。
+- **三平台内置 Deno**：Windows / macOS / Linux 发布包都自带对应架构的 Deno 单文件可执行程序，无需用户另装。
 - **错误行内提示**：解析/下载失败直接在界面显示中文原因，不弹模态窗。
-- **完全独立**：源码模式可用 `vendor/yt_dlp`；Windows 打包版内置 pip 收集的 yt-dlp，不依赖系统环境。
+- **完全独立**：源码模式优先使用 `vendor/yt_dlp`；打包版内置 pip 收集的 yt-dlp，不依赖系统 Python 或 yt-dlp。
 
 ## 下载
 
@@ -28,19 +30,19 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS | `video-downloader-1.0.1-macOS.pkg` | 双击安装到“应用程序”（内置 aria2c 多连接，Intel 版，Apple Silicon 走 Rosetta 2） |
-| macOS | `video-downloader-1.0.1-macOS.zip` | 含 pkg + 安装说明，方便转发 |
-| Windows | `plume-1.1.0-windows.zip` | 免安装 exe，内置 ffmpeg + aria2c，解压后双击 `Plume.exe`（GitHub Actions 构建） |
+| Windows | `plume-1.2.0-windows.zip` | 免安装便携版，解压后双击 `Plume.exe`；内置 ffmpeg、aria2c、Deno |
+| macOS（Intel） | `plume-1.2.0-macos-x64.zip` | 解压得到 `Plume.app`，拖入“应用程序”；内置 ffmpeg、aria2c、Deno；Apple Silicon 走 Rosetta 2 |
+| Linux（amd64） | `plume_1.2.0_amd64.deb` | `sudo apt install ./plume_1.2.0_amd64.deb`；安装到 `/opt/plume`，系统依赖 `ffmpeg`、`aria2`、`xdg-utils`，内置 Deno |
 
-> Windows exe 未做代码签名，首次运行可能被 SmartScreen 拦截：点“更多信息 → 仍要运行”。
+> Windows exe 与 macOS App 未做代码签名，首次运行可能被 SmartScreen / Gatekeeper 拦截：Windows 点“更多信息 → 仍要运行”，macOS 右键 App → 打开。
 >
-也可以直接克隆本仓库，按下面的“源码运行”操作。
+> Release 同时附带 `SHA256SUMS.txt` 供校验。也可以直接克隆本仓库，按下面的“源码运行”操作。
 
 ---
 
 ## Windows：源码运行
 
-> 不想装 Python？直接下载 Release 里的 `plume-1.1.0-windows.zip`，解压双击 `Plume.exe` 即可。以下是从源码运行/二次打包的步骤。
+> 不想装 Python？直接下载 Release 里的 `plume-1.2.0-windows.zip`，解压双击 `Plume.exe` 即可。以下是从源码运行/二次打包的步骤。
 
 ### 1. 安装 Python
 
@@ -76,45 +78,46 @@ python -m pip install pillow
 
 - 启动器会自动寻找 `pythonw.exe`；
 - `vendor/yt_dlp` 已随包携带，不需要 `pip install yt-dlp`；
-- `bin/aria2c.exe` 存在时会自动启用加速，不存在则退回内置下载器。
+- `bin/aria2c.exe` 存在时会自动启用加速，不存在则退回内置下载器；
+- 要下载 YouTube 1440P/4K，源码模式建议安装 Deno（`winget install DenoLand.Deno` 或把 `deno.exe` 放进 `bin\`）；发布包已内置。
 
 ### 5. 打包成 exe（可选）
 
 Windows 上安装 PyInstaller 后执行：
 
 ```bat
-py -m pip install pyinstaller pillow yt-dlp
+py -m pip install pyinstaller pillow "yt-dlp[default]"
 py -m PyInstaller --noconfirm --clean --windowed --name Plume --icon AppIcon.ico ^
   --collect-all yt_dlp ^
+  --collect-all yt_dlp_ejs ^
   --hidden-import optparse ^
   --add-data "AppIcon.ico;." ^
   --add-binary "bin/aria2c.exe;bin" ^
+  --add-binary "bin/deno.exe;bin" ^
   --add-data "bin/cacert.pem;bin" ^
   --add-binary "bin/ffmpeg.exe;bin" ^
   --add-binary "bin/ffprobe.exe;bin" ^
+  --add-data "bin/ffmpeg-LICENSE.txt;bin" ^
   downloader_gui.py
 ```
 
-> 先把 `ffmpeg.exe` / `ffprobe.exe` 放进 `bin\`，或直接从 Release 下载已内置 ffmpeg 的完整包。
+> 先把 `ffmpeg.exe` / `ffprobe.exe` / `deno.exe` 放进 `bin\`，或直接从 Release 下载已内置这些工具的完整包。
 
 生成在 `dist\Plume\`。把整个目录压缩后即可分发；目标电脑不需要安装 Python。
 
-> 注意：PyInstaller 不能跨平台打包。Windows 的 exe 必须在 Windows 上生成；macOS 的 `.app` 必须在 macOS 上生成。
+> 注意：PyInstaller 不能跨平台打包。Windows 的 exe 必须在 Windows 上生成，macOS 的 `.app` 必须在 macOS 上生成，Linux 的 `.deb` 必须在 Linux 上生成。
 
 ---
 
 ## macOS：安装包 / 源码运行
 
-### 方案 A：安装包（推荐给普通用户）
+### 方案 A：发布包（推荐给普通用户）
 
-1. 从 [Releases](../../releases/latest) 下载 `video-downloader-1.0.1-macOS.pkg`；
-2. 双击安装，默认装到 `/Applications`；
-3. 首次打开若提示“无法验证开发者”：右键 App → **打开** → 再点“打开”。
+1. 从 [Releases](../../releases/latest) 下载 `plume-1.2.0-macos-x64.zip`；
+2. 解压得到 `Plume.app`，拖到“应用程序”文件夹；
+3. 首次打开若提示“无法验证开发者”：右键 App → **打开** → 再点“打开”。也可以在终端执行 `xattr -cr /Applications/Plume.app`。
 
-当前 pkg 是 **Intel x86_64** 版本。Apple Silicon（M 系列）首次运行会提示安装 **Rosetta 2**，点“安装”即可。
-
-> **安装后 Launchpad 找不到 App？**
-> 先检查 `/Applications/视频下载器.app`。macOS Installer 有一个“重定位”机制：如果系统里已有同 bundle id 的旧副本（例如之前从源码构建目录运行过 `dist/视频下载器.app`），它会把新版本装到旧位置。删除旧副本后重新安装即可；修复版 pkg 已禁用重定位。详见 [macOS 安装说明](docs/INSTALL-macOS.txt)。
+当前发布包是 **Intel x86_64** 版本（`Plume.app` 内置 ffmpeg、aria2c、Deno）。Apple Silicon（M 系列）首次运行会提示安装 **Rosetta 2**，点“安装”即可。详细说明见 [docs/INSTALL-macOS.txt](docs/INSTALL-macOS.txt)。
 
 ### 方案 B：源码运行
 
@@ -145,9 +148,46 @@ brew install ffmpeg
 ./build_mac.command
 ```
 
-脚本会自动安装 PyInstaller、打包 ffmpeg，并在 `dist/` 生成 `视频下载器.app`。目标 Mac 不需要安装 Python。
+脚本会自动安装 PyInstaller、准备 ffmpeg / aria2c、下载 Deno，并在 `dist/` 生成 `Plume.app`。目标 Mac 不需要安装 Python。
 
-> 在 Apple Silicon Mac 上执行，生成的就是 arm64 版本；在 Intel Mac 上执行，生成的是 x86_64 版本。
+> 在 Apple Silicon Mac 上执行，生成的就是 arm64 版本；在 Intel Mac 上执行，生成的是 x86_64 版本。当前官方发布包只提供 Intel x86_64。
+
+---
+
+## Linux：.deb 安装 / 源码运行
+
+### 方案 A：.deb 安装包（Debian / Ubuntu，amd64）
+
+```bash
+sudo apt install ./plume_1.2.0_amd64.deb
+```
+
+安装后：
+
+- 程序位于 `/opt/plume`，命令 `plume` 可直接启动；
+- 应用菜单中会出现 **Plume**；
+- 自动安装依赖 `ffmpeg`、`aria2`、`xdg-utils`；
+- 内置 Deno，位于程序资源目录中。
+
+卸载：`sudo apt remove plume`。
+
+### 方案 B：源码运行
+
+需要 Python 3.10+（带 Tkinter）和 ffmpeg：
+
+```bash
+sudo apt install python3 python3-tk ffmpeg aria2 xdg-utils
+python3 -m pip install -r requirements.txt
+python3 downloader_gui.py
+```
+
+### 方案 C：本地打包 .deb
+
+```bash
+./build_linux_deb.sh
+```
+
+输出 `dist/plume_1.2.0_amd64.deb`。详细说明见 [docs/BUILD.md](docs/BUILD.md)。
 
 ---
 
@@ -163,7 +203,8 @@ brew install ffmpeg
 ### 代理
 
 - Windows 默认 `127.0.0.1:10808`（v2rayN 常用）；
-- macOS 默认 `127.0.0.1:7890`（Clash/ClashX 常用）。
+- macOS 默认 `127.0.0.1:7890`（Clash/ClashX 常用）；
+- Linux 默认 `127.0.0.1:10808`。
 
 在“设置 → 代理地址”里改成你实际使用的端口。B站默认直连，可在设置里勾选“B站也走代理”。
 
@@ -182,8 +223,9 @@ YouTube 和 B站各有一个 cookies 字段，互不混用。使用 Netscape 格
 | 平台 | 位置 |
 |---|---|
 | Windows 源码 | 项目目录 `config.json` |
-| Windows exe | `%APPDATA%\VideoDownloader\config.json`（Plume 沿用旧目录，升级 1.0.2 不丢设置） |
+| Windows exe | `%APPDATA%\VideoDownloader\config.json`（Plume 沿用旧目录，升级不丢设置） |
 | macOS | `~/Library/Application Support/VideoDownloader/config.json` |
+| Linux | `~/.config/VideoDownloader/config.json` |
 
 删除配置文件即可恢复默认（不会删除已下载的视频）。
 
@@ -193,25 +235,33 @@ YouTube 和 B站各有一个 cookies 字段，互不混用。使用 Netscape 格
 
 ```text
 video-downloader/
-├─ downloader_gui.py        # 主程序（Windows / macOS 共用）
-├─ 启动下载器.bat            # Windows 源码启动器
-├─ 启动下载器.command        # macOS 源码启动器
-├─ build_mac.command        # macOS 一键打包 .app
-├─ video_downloader.spec    # macOS PyInstaller 配置
-├─ AppIcon.ico              # Windows exe / 窗口图标
-├─ make_icon.py             # 生成 macOS AppIcon.png / .icns
-├─ make_icon_windows.py     # 从 PlumeIcon.png 生成 AppIcon.ico
-├─ requirements.txt         # 运行依赖
-├─ vendor/yt_dlp/           # 随包携带的 yt-dlp
-├─ vendor/aria2c            # macOS 内置 aria2c 1.37.0
+├─ downloader_gui.py           # 主程序（Windows / macOS / Linux 共用）
+├─ 启动下载器.bat               # Windows 源码启动器
+├─ 启动下载器.command           # macOS 源码启动器
+├─ build_mac.command           # macOS 一键打包 .app
+├─ build_linux_deb.sh          # Linux 一键打包 .deb
+├─ video_downloader.spec       # macOS PyInstaller 配置
+├─ video_downloader_linux.spec # Linux PyInstaller 配置
+├─ AppIcon.ico                 # Windows exe / 窗口图标
+├─ make_icon.py                # 从 PlumeIcon.png 生成 AppIcon.png / .icns
+├─ make_icon_windows.py        # 从 PlumeIcon.png 生成 AppIcon.ico
+├─ requirements.txt            # 运行依赖
+├─ .github/workflows/
+│  ├─ build-windows.yml        # Windows CI（仅构建，不发 Release）
+│  └─ release.yml              # 三平台统一构建并发布 Release
+├─ vendor/yt_dlp/              # 随包携带的 yt-dlp
+├─ vendor/yt_dlp_ejs/          # YouTube JS challenge 脚本
+├─ vendor/aria2c               # macOS 内置 aria2c 1.37.0
 ├─ bin/
-│  ├─ aria2c.exe            # Windows 可选加速器
-│  └─ cacert.pem            # aria2c 证书
+│  ├─ aria2c.exe               # Windows 可选加速器
+│  ├─ cacert.pem               # aria2c 证书
+│  └─ ffmpeg-LICENSE.txt       # CI 构建时生成
 ├─ assets/
-│  ├─ AppIcon.png           # macOS 图标源
-│  └─ PlumeIcon.png         # Plume 图标源
+│  ├─ AppIcon.png              # 由 PlumeIcon.png 生成
+│  └─ PlumeIcon.png            # Plume 图标源
 └─ docs/
    ├─ BUILD.md
+   ├─ CHANGELOG.md
    └─ INSTALL-macOS.txt
 ```
 
@@ -225,21 +275,22 @@ video-downloader/
 python3 -m pip install -r requirements.txt
 ```
 
-`requirements.txt` 只包含 `pillow` 和 `yt-dlp`；程序优先使用 `vendor/yt_dlp`，所以不装 yt-dlp 也能运行。
+`requirements.txt` 包含 `pillow` 和 `yt-dlp[default]`；程序优先使用 `vendor/yt_dlp`，所以不装 yt-dlp 也能运行。
 
 ### 更新 yt-dlp
 
 ```bash
 python3 -m pip install --upgrade --target vendor yt-dlp
+python3 -m pip install --upgrade --target vendor "yt-dlp[default]"
 ```
 
 更新后建议删除 `vendor/yt_dlp/__pycache__`，再运行一次程序确认解析正常。
 
-### macOS 打包
+### 打包
 
-```bash
-./build_mac.command
-```
+- macOS：`./build_mac.command` → `dist/Plume.app`
+- Linux：`./build_linux_deb.sh` → `dist/plume_1.2.0_amd64.deb`
+- Windows / 三平台统一发布：由 GitHub Actions 的 `release.yml` 在推送 `v*` 标签时自动完成。
 
 详细说明见 [docs/BUILD.md](docs/BUILD.md)。
 
@@ -248,13 +299,17 @@ python3 -m pip install --upgrade --target vendor yt-dlp
 ## 常见问题
 
 **Q：提示“未找到 ffmpeg”**  
-A：安装 ffmpeg，或在“设置”里指定 ffmpeg 所在目录。720P 及以下通常不需要 ffmpeg。
+A：安装 ffmpeg，或在“设置”里指定 ffmpeg 所在目录。720P 及以下通常不需要 ffmpeg。Linux 可执行 `sudo apt install ffmpeg`。
 
 **Q：提示“缺少 Tkinter”**  
-A：安装 python.org 的官方 Python；Homebrew 用户执行 `brew install python-tk`。
+A：Windows/macOS 安装 python.org 的官方 Python；macOS Homebrew 用户执行 `brew install python-tk`；Ubuntu/Debian 执行 `sudo apt install python3-tk`。
 
 **Q：macOS 提示“无法打开，因为无法验证开发者”**  
-A：右键 App → 打开；或执行 `xattr -cr /Applications/视频下载器.app`。
+A：右键 App → 打开；或执行 `xattr -cr /Applications/Plume.app`。
+
+**Q：YouTube 只有 1080P，没有 1440P/4K？**
+
+A：确认使用 v1.2.0 发布包（内置 Deno 与 yt-dlp-ejs）。源码模式请安装 Deno 或 Node.js 22+，并确认 `vendor/yt_dlp_ejs` 存在。
 
 **Q：YouTube 提示“Sign in to confirm you're not a bot”**  
 A：当前代理出口 IP 被 YouTube 标记。换一个代理节点，或在设置里导入 cookies。
@@ -268,11 +323,17 @@ A：不支持。这是刻意设计，避免误拉大量视频。粘贴合集/频
 **Q：Windows 上双击 bat 一闪而过？**  
 A：在 cmd 里运行 `启动下载器.bat` 查看报错；通常是没装 Python，或 Python 没加入 PATH。
 
+**Q：Linux 上安装 deb 时提示缺少依赖？**
+
+A：先执行 `sudo apt update`，再用 `sudo apt install ./plume_1.2.0_amd64.deb` 让 apt 自动补齐依赖。
+
 ---
 
 ## 第三方组件
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — Unlicense
+- [yt-dlp-ejs](https://github.com/yt-dlp/yt-dlp-ejs) — Unlicense
+- [Deno](https://github.com/denoland/deno) — MIT
 - [aria2](https://github.com/aria2/aria2) — GPL-2.0
 - [FFmpeg](https://ffmpeg.org/) — LGPL/GPL（取决于构建）
 - [Pillow](https://python-pillow.org/) — HPND

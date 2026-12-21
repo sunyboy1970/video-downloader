@@ -16,18 +16,20 @@ import re
 import json
 import queue
 import shutil
+import tempfile
 import threading
 import subprocess
 import time
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, font as tkfont
 from pathlib import Path
 
-# ---------- 平台适配（Windows / macOS） ----------
-# 这份代码同时支持 Windows 源码运行、macOS 源码运行，以及
-# PyInstaller 打出来的 macOS .app（此时 sys.frozen 为 True）。
+# ---------- 平台适配（Windows / macOS / Linux） ----------
+# 这份代码同时支持 Windows、macOS、Linux 源码运行，以及
+# PyInstaller 打出来的 macOS .app / Linux 目录包（此时 sys.frozen 为 True）。
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
 FROZEN = bool(getattr(sys, "frozen", False))
 
 # 资源目录：源码运行时是脚本所在目录；打包后是 PyInstaller 的 _MEIPASS
@@ -36,17 +38,52 @@ RES_DIR = Path(getattr(sys, "_MEIPASS", SCRIPT_DIR))
 
 
 def apply_window_icon(window):
-    """Windows 标题栏/任务栏使用随包携带的 Plume 图标；其他平台保持默认。"""
-    if not IS_WIN:
+    """Windows 用 .ico，Linux 用 PNG 设置窗口图标；macOS 由 .app 包图标决定。"""
+    if IS_MAC:
         return
-    icon_path = RES_DIR / "AppIcon.ico"
-    if not icon_path.is_file():
-        icon_path = SCRIPT_DIR / "AppIcon.ico"
-    if icon_path.is_file():
-        try:
-            window.iconbitmap(default=str(icon_path))
-        except tk.TclError:
-            pass
+    if IS_WIN:
+        icon_path = RES_DIR / "AppIcon.ico"
+        if not icon_path.is_file():
+            icon_path = SCRIPT_DIR / "AppIcon.ico"
+        if icon_path.is_file():
+            try:
+                window.iconbitmap(default=str(icon_path))
+            except tk.TclError:
+                pass
+        return
+    # Linux：Tk 支持 iconphoto，使用随包携带的 Plume PNG 图标
+    for icon_path in (RES_DIR / "assets" / "PlumeIcon.png",
+                      SCRIPT_DIR / "assets" / "PlumeIcon.png"):
+        if icon_path.is_file():
+            try:
+                photo = tk.PhotoImage(file=str(icon_path))
+                window.iconphoto(True, photo)
+                window._plume_icon_photo = photo  # 防止被垃圾回收
+            except (tk.TclError, OSError):
+                pass
+            break
+
+
+def configure_platform_fonts():
+    """Linux 没有微软雅黑/苹方，启动时从系统已装字体里挑一个中文字体。"""
+    global UI_FONT, MONO_FONT
+    if not IS_LINUX:
+        return
+    try:
+        available = set(tkfont.families())
+    except tk.TclError:
+        return
+    for name in ("Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
+                 "WenQuanYi Micro Hei", "WenQuanYi Zen Hei",
+                 "Droid Sans Fallback", "DejaVu Sans"):
+        if name in available:
+            UI_FONT = name
+            break
+    for name in ("Noto Sans Mono CJK SC", "Noto Sans Mono", "DejaVu Sans Mono",
+                 "Liberation Mono", "Courier New"):
+        if name in available:
+            MONO_FONT = name
+            break
 
 
 def app_data_dir():
@@ -75,15 +112,15 @@ if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_TITLE = f"Plume · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
 LOG_FILE = app_data_dir() / "last-download.log"
 
-# 字体：macOS 上没有微软雅黑，用苹方；等宽字体同样分平台
-UI_FONT = "PingFang SC" if IS_MAC else "Microsoft YaHei UI"
-MONO_FONT = "Menlo" if IS_MAC else "Consolas"
+# 字体：macOS 用苹方，Windows 用微软雅黑，Linux 启动时在 configure_platform_fonts() 里探测
+UI_FONT = "PingFang SC" if IS_MAC else ("Microsoft YaHei UI" if IS_WIN else "DejaVu Sans")
+MONO_FONT = "Menlo" if IS_MAC else ("Consolas" if IS_WIN else "DejaVu Sans Mono")
 
 DEFAULT_CONFIG = {
     # 留空 = 自动查找（.app 内置 bin/、PATH、/opt/homebrew/bin、/usr/local/bin）
@@ -101,7 +138,92 @@ DEFAULT_CONFIG = {
     "cookies_file_bili": "",
 }
 
+# ---------- 界面主题（参考 Motrix 2.x 的视觉语言） ----------
+# 取色自 Motrix 的 globals.css 设计令牌：白底 + 中性灰 + 1px 细边框，
+# 青色（chart-1）作为下载强调色，选中行用 #E4EBF3。
+UI_BG = "#FFFFFF"
+UI_SIDEBAR = "#FAFAFA"
+UI_SOFT = "#F5F5F5"
+UI_FG = "#0A0A0A"
+UI_MUTED = "#737373"
+UI_BORDER = "#E5E5E5"
+UI_SELECT = "#E4EBF3"
+UI_ACCENT = "#0BA8E6"
+UI_ACCENT_HOVER = "#0284C7"
+UI_ACCENT_SOFT = "#BAE6FD"
+UI_SUCCESS = "#16A34A"
+UI_DANGER = "#DC2626"
+
 # ---------- 工具函数 ----------
+
+def _filesystem_type(path):
+    """Linux 上从 /proc/mounts 找最长挂载前缀对应的文件系统；其它平台返回空串。"""
+    if not path or IS_WIN or IS_MAC:
+        return ""
+    try:
+        target = os.path.realpath(str(path))
+        best, best_fs = "", ""
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                if (target == mp or target.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best):
+                    best, best_fs = mp, parts[2]
+        return best_fs
+    except OSError:
+        return ""
+
+
+def aria2_transfer_args(size_bytes=None, outdir=None):
+    """按 Motrix 的引擎调参思路生成 aria2c 传输参数（给 yt-dlp --downloader-args 用）。
+
+    Motrix 会按文件大小、磁盘/文件系统决定 split、min-split-size、disk-cache、
+    file-allocation；这里用“文件大小 + 挂载文件系统”做同样的调整，避免对
+    小文件硬开 16 连接、在 APFS 或网络盘上做无意义的整文件预分配。
+    """
+    mb, gb = 1024 * 1024, 1024 ** 3
+    size = size_bytes if isinstance(size_bytes, (int, float)) and size_bytes > 0 else None
+    if size is None or size < 256 * mb:
+        tier = "small"
+    elif size < 4 * gb:
+        tier = "medium"
+    elif size < 20 * gb:
+        tier = "large"
+    else:
+        tier = "huge"
+    fs = _filesystem_type(outdir)
+    network_fs = fs in ("nfs", "nfs4", "cifs", "smbfs", "smb3", "fuse.sshfs", "afp", "webdav")
+    if network_fs:
+        conns, min_split, cache = 2, 20 * mb, 16 * mb
+    elif tier == "small":
+        conns, min_split, cache = 8, 1 * mb, 32 * mb
+    elif tier == "medium":
+        conns, min_split, cache = 16, 4 * mb, 32 * mb
+    elif tier == "large":
+        conns, min_split, cache = 32, 10 * mb, 64 * mb
+    else:
+        conns, min_split, cache = 64, 20 * mb, 64 * mb
+    # 视频站单服务器普遍限连接数；同时 aria2 要求 -x 与 -s 匹配，16 路是稳妥上限
+    conns = min(conns, 16)
+    if IS_MAC:
+        alloc = "none"          # APFS SSD：Motrix 默认不做预分配
+    elif network_fs or fs in ("vfat", "exfat"):
+        alloc = "none"
+    elif IS_WIN:
+        alloc = "none" if tier == "small" else "prealloc"
+    elif fs in ("ext4", "xfs", "btrfs", "bcachefs"):
+        alloc = "none" if tier == "small" else "falloc"
+    else:
+        alloc = "none" if tier == "small" else "prealloc"
+    return (
+        f"-x{conns} -s{conns} -k{min_split // mb}M --disk-cache={cache // mb}M "
+        f"--file-allocation={alloc} --http-accept-gzip=false --remote-time=true "
+        f"--connect-timeout=30 --timeout=30 --console-log-level=error "
+        f"--retry-wait=2 --max-tries=10"
+    )
+
 
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
@@ -142,7 +264,12 @@ def find_ffmpeg(cfg):
         if p.strip():
             for n in ffmpeg_names():
                 cands.append(Path(p) / n)
-    extra = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] if IS_MAC else []
+    if IS_MAC:
+        extra = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    elif IS_LINUX:
+        extra = ["/usr/bin", "/usr/local/bin", "/snap/bin"]
+    else:
+        extra = []
     for d in extra:
         for n in ffmpeg_names():
             cands.append(Path(d) / n)
@@ -170,6 +297,59 @@ def find_aria2c():
     return Path(w) if w else None
 
 
+def find_js_runtimes():
+    """返回 yt-dlp 可用的 JS 运行时参数（如 ["node:/path/to/node"]）。
+
+    YouTube 的高清格式（1440P/4K）需要解 JS challenge；yt-dlp 依赖
+    yt-dlp-ejs（已随 vendor 提供）和 Deno/Node.js(22+)/QuickJS/Bun 之一。
+    找不到运行时时 yt-dlp 往往只能拿到 1080P 或更少的格式。
+    """
+    if IS_WIN:
+        dirs = [RES_DIR / "bin", SCRIPT_DIR / "bin", RES_DIR, SCRIPT_DIR]
+        env = os.environ
+        for base in (env.get("ProgramFiles"), env.get("ProgramFiles(x86)"),
+                     os.path.join(env["LOCALAPPDATA"], "Programs")
+                     if env.get("LOCALAPPDATA") else None):
+            if base:
+                dirs.append(Path(base))
+        home = Path.home()
+        dirs += [home / ".deno" / "bin", home / ".bun" / "bin"]
+    else:
+        dirs = [RES_DIR / "bin", SCRIPT_DIR / "bin", RES_DIR, SCRIPT_DIR]
+        dirs += [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin"),
+                 Path.home() / ".deno" / "bin", Path.home() / ".bun" / "bin"]
+        nvm = Path.home() / ".nvm" / "versions" / "node"
+        if nvm.is_dir():
+            def _vkey(p):
+                return tuple(int(x) for x in re.findall(r"\d+", p.name)) or (0,)
+            dirs += [d / "bin" for d in sorted(nvm.glob("v*"), key=_vkey, reverse=True)]
+    # 优先顺序与 yt-dlp 一致：deno > node > quickjs > bun
+    specs = (("deno", ("deno.exe",) if IS_WIN else ("deno",)),
+             ("node", ("node.exe",) if IS_WIN else ("node",)),
+             ("quickjs", ("qjs.exe",) if IS_WIN else ("qjs", "qjs-ng")),
+             ("bun", ("bun.exe",) if IS_WIN else ("bun",)))
+    found = []
+    for runtime, names in specs:
+        path = None
+        for n in names:
+            w = shutil.which(n)
+            if w:
+                path = Path(w)
+                break
+        if path is None:
+            for d in dirs:
+                for n in names:
+                    p = d / n
+                    if p.is_file():
+                        path = p
+                        break
+                if path:
+                    break
+        if path:
+            found.append(f"{runtime}:{path}")
+    return found
+
+
 def find_ytdlp():
     """返回 (可执行命令列表, 说明)。"""
     if FROZEN:
@@ -193,17 +373,26 @@ def open_path(target):
     t = str(target)
     if IS_WIN:
         os.startfile(t)  # type: ignore[attr-defined]
-    else:
+    elif IS_MAC:
         subprocess.Popen(["open", t])
+    else:
+        cmd = "xdg-open" if shutil.which("xdg-open") else "open"
+        try:
+            subprocess.Popen([cmd, t])
+        except OSError:
+            pass
 
 
 def reveal_path(target):
-    """在系统文件管理器里定位文件：Windows 选中，macOS Finder 高亮。"""
+    """在系统文件管理器里定位文件：Windows 选中，macOS Finder 高亮，Linux 打开所在目录。"""
     t = os.path.normpath(str(target))
     if IS_WIN:
         subprocess.Popen(["explorer", "/select,", t])
-    else:
+    elif IS_MAC:
         subprocess.Popen(["open", "-R", t])
+    else:
+        folder = t if os.path.isdir(t) else os.path.dirname(t)
+        open_path(folder or ".")
 
 
 def site(url):
@@ -286,6 +475,7 @@ class App(tk.Tk):
     def __init__(self):
         enable_dpi_awareness()
         super().__init__()
+        configure_platform_fonts()
         self.cfg = load_config()
         self.title(APP_TITLE)
         apply_window_icon(self)
@@ -342,8 +532,12 @@ class App(tk.Tk):
     def _check_env(self):
         msgs = []
         if not self.ffmpeg_dir:
-            tip = ("可运行 brew install ffmpeg，或在设置里指定 ffmpeg 目录"
-                   if IS_MAC else "请在设置中指定目录")
+            if IS_MAC:
+                tip = "可运行 brew install ffmpeg，或在设置里指定 ffmpeg 目录"
+            elif IS_LINUX:
+                tip = "可运行 sudo apt install ffmpeg，或在设置里指定 ffmpeg 目录"
+            else:
+                tip = "请在设置中指定目录"
             msgs.append(f"未找到 ffmpeg —— 将无法合并高清音视频，{tip}")
             self.status_var.set("⚠ 缺少 ffmpeg")
         if not msgs:
@@ -352,14 +546,89 @@ class App(tk.Tk):
     # ---- UI ----
     def _build_ui(self):
         style = ttk.Style(self)
+        # clam 支持完整自定义配色；aqua/vista 会忽略颜色，无法做出 Motrix 那种
+        # 白底卡片 + 中性灰 + 青色强调的观感（三个平台表现也更一致）。
         try:
-            style.theme_use("aqua" if IS_MAC else "vista")
+            style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Treeview", rowheight=26)
+        self.configure(bg=UI_BG)
+        style.configure(".", background=UI_BG, foreground=UI_FG,
+                        font=(UI_FONT, 10), bordercolor=UI_BORDER,
+                        lightcolor=UI_BORDER, darkcolor=UI_BORDER,
+                        troughcolor=UI_SOFT, focuscolor=UI_ACCENT)
+        style.configure("TFrame", background=UI_BG)
+        style.configure("Sidebar.TFrame", background=UI_SIDEBAR)
+        style.configure("TLabel", background=UI_BG, foreground=UI_FG)
+        style.configure("Sidebar.TLabel", background=UI_SIDEBAR, foreground=UI_FG)
+        style.configure("Title.TLabel", background=UI_BG, foreground=UI_FG,
+                        font=(UI_FONT, 12, "bold"))
+        style.configure("Muted.TLabel", background=UI_BG, foreground=UI_MUTED,
+                        font=(UI_FONT, 9))
+        style.configure("TButton", background=UI_SOFT, foreground=UI_FG,
+                        borderwidth=0, relief="flat", padding=(12, 6),
+                        lightcolor=UI_SOFT, darkcolor=UI_SOFT)
+        style.map("TButton",
+                  background=[("disabled", UI_SOFT), ("pressed", "#E5E5E5"),
+                              ("active", "#ECECEC")],
+                  foreground=[("disabled", "#A3A3A3")],
+                  lightcolor=[("active", "#ECECEC"), ("pressed", "#E5E5E5")],
+                  darkcolor=[("active", "#ECECEC"), ("pressed", "#E5E5E5")])
+        style.configure("Accent.TButton", background=UI_ACCENT, foreground="#FFFFFF",
+                        font=(UI_FONT, 10, "bold"), padding=(16, 7),
+                        lightcolor=UI_ACCENT, darkcolor=UI_ACCENT)
+        style.map("Accent.TButton",
+                  background=[("disabled", UI_ACCENT_SOFT), ("pressed", UI_ACCENT_HOVER),
+                              ("active", UI_ACCENT_HOVER)],
+                  foreground=[("disabled", "#FFFFFF")],
+                  lightcolor=[("active", UI_ACCENT_HOVER), ("pressed", UI_ACCENT_HOVER)],
+                  darkcolor=[("active", UI_ACCENT_HOVER), ("pressed", UI_ACCENT_HOVER)])
+        style.configure("TEntry", fieldbackground=UI_BG, foreground=UI_FG,
+                        bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER,
+                        insertcolor=UI_FG, padding=6, relief="flat", borderwidth=1)
+        style.map("TEntry", bordercolor=[("focus", UI_ACCENT)],
+                  lightcolor=[("focus", UI_ACCENT)], darkcolor=[("focus", UI_ACCENT)])
+        style.configure("TCombobox", fieldbackground=UI_BG, background=UI_SOFT,
+                        foreground=UI_FG, arrowcolor=UI_MUTED,
+                        bordercolor=UI_BORDER, lightcolor=UI_BORDER, darkcolor=UI_BORDER,
+                        padding=5)
+        style.map("TCombobox", fieldbackground=[("readonly", UI_BG)],
+                  bordercolor=[("focus", UI_ACCENT)])
+        style.configure("TCheckbutton", background=UI_BG, foreground=UI_FG,
+                        focuscolor=UI_BG)
+        style.map("TCheckbutton", background=[("active", UI_BG)],
+                  indicatorcolor=[("selected", UI_ACCENT), ("!selected", UI_BG)])
+        style.configure("TLabelframe", background=UI_BG, bordercolor=UI_BORDER,
+                        borderwidth=1, relief="solid", padding=8)
+        style.configure("TLabelframe.Label", background=UI_BG, foreground=UI_FG,
+                        font=(UI_FONT, 10, "bold"))
+        style.configure("Sidebar.TLabelframe", background=UI_SIDEBAR,
+                        bordercolor=UI_BORDER, borderwidth=1, relief="solid", padding=8)
+        style.configure("Sidebar.TLabelframe.Label", background=UI_SIDEBAR,
+                        foreground=UI_FG, font=(UI_FONT, 10, "bold"))
+        style.configure("Treeview", background=UI_BG, fieldbackground=UI_BG,
+                        foreground=UI_FG, rowheight=36, borderwidth=0,
+                        relief="flat", font=(UI_FONT, 9))
+        style.map("Treeview", background=[("selected", UI_SELECT)],
+                  foreground=[("selected", UI_FG)])
+        style.configure("Treeview.Heading", background=UI_SOFT, foreground=UI_MUTED,
+                        font=(UI_FONT, 9), relief="flat", borderwidth=0,
+                        lightcolor=UI_SOFT, darkcolor=UI_BORDER, padding=(6, 7))
+        style.map("Treeview.Heading", background=[("active", "#ECECEC")])
+        style.configure("Sidebar.Treeview", background=UI_SIDEBAR,
+                        fieldbackground=UI_SIDEBAR, foreground=UI_FG,
+                        rowheight=36, borderwidth=0, relief="flat", font=(UI_FONT, 9))
+        style.map("Sidebar.Treeview", background=[("selected", UI_SELECT)],
+                  foreground=[("selected", UI_FG)])
+        style.configure("Horizontal.TProgressbar", troughcolor=UI_SOFT,
+                        background=UI_ACCENT, bordercolor=UI_SOFT,
+                        lightcolor=UI_ACCENT, darkcolor=UI_ACCENT, thickness=8)
+        style.configure("Vertical.TScrollbar", background=UI_SOFT, troughcolor=UI_BG,
+                        bordercolor=UI_BG, arrowcolor=UI_MUTED, relief="flat")
+        style.map("Vertical.TScrollbar", background=[("active", "#E5E5E5")])
 
         # 顶部：URL 输入 + 工具按钮（一行）
-        top = ttk.Frame(self, padding=(10, 8, 10, 4))
+        top = ttk.Frame(self, padding=(14, 12, 14, 6))
         top.pack(fill="x")
 
         # 按钮先 pack（side=right），输入框最后 fill=x 占剩余 —— 否则按钮会被挤出窗口
@@ -369,17 +638,17 @@ class App(tk.Tk):
         self.btn_paste = ttk.Button(top, text="粘贴", width=6, command=self.paste_and_go)
         self.btn_paste.pack(side="right")
 
-        ttk.Label(top, text="链接").pack(side="left")
+        ttk.Label(top, text="链接", style="Muted.TLabel").pack(side="left")
         self.url_var = tk.StringVar()
         self.url_entry = ttk.Entry(top, textvariable=self.url_var, font=(MONO_FONT, 10))
-        self.url_entry.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        self.url_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
         self.url_entry.bind("<Return>", lambda e: self.resolve())
         self.url_var.trace_add("write", self._on_url_change)
 
-        # 提示条：黄色行内错误区（不弹模态）
+        # 提示条：Motrix 风格的浅色状态条（不弹模态）
         self.banner = tk.Label(self, text="", anchor="w", justify="left",
-                               bg="#FFF4CE", fg="#7A4F00", font=(UI_FONT, 9),
-                               padx=8, pady=4, wraplength=int(1020 * self.dpi_scale))
+                               bg="#FEF3C7", fg="#92400E", font=(UI_FONT, 9),
+                               padx=10, pady=6, bd=0, wraplength=int(1020 * self.dpi_scale))
         # 初始隐藏
 
         # 中部：左右分栏（用固定宽右栏，不用 PanedWindow —— 后者的权重会把分隔条位置改回去，
@@ -387,21 +656,27 @@ class App(tk.Tk):
         mid = ttk.Frame(self)
         self.mid = mid
 
-        # 右：下载队列（宽度随窗口走，先 pack 占位）
-        right = ttk.Frame(mid, width=int(360 * self.dpi_scale))
-        right.pack(side="right", fill="y", padx=(8, 0))
+        # 右：下载队列（宽度随窗口走，先 pack 占位）—— 仿 Motrix 的浅灰侧栏
+        right = tk.Frame(mid, width=int(360 * self.dpi_scale), bg=UI_SIDEBAR,
+                         highlightthickness=1, highlightbackground=UI_BORDER)
+        right.pack(side="right", fill="y", padx=(10, 0))
         right.pack_propagate(False)
         self.right_frame = right
 
-        qf = ttk.LabelFrame(right, text="下载队列", padding=4)
-        qf.pack(fill="both", expand=True)
+        qf = ttk.LabelFrame(right, text="下载队列", padding=6, style="Sidebar.TLabelframe")
+        qf.pack(fill="both", expand=True, padx=1, pady=1)
 
         qcols = ("title", "progress", "status")
-        self.queue = ttk.Treeview(qf, columns=qcols, show="headings", height=8)
+        self.queue = ttk.Treeview(qf, columns=qcols, show="headings", height=8,
+                                  style="Sidebar.Treeview")
         for c, w, t in zip(qcols, (150, 55, 115), ("标题", "进度", "状态")):
             self.queue.heading(c, text=t)
             self.queue.column(c, width=w, minwidth=40,
                               anchor="w" if c == "title" else "center")
+        self.queue.tag_configure("run", foreground=UI_ACCENT)
+        self.queue.tag_configure("done", foreground=UI_SUCCESS)
+        self.queue.tag_configure("err", foreground=UI_DANGER)
+        self.queue.tag_configure("odd", background="#F3F4F6")
         qvs = ttk.Scrollbar(qf, orient="vertical", command=self.queue.yview)
         self.queue.configure(yscrollcommand=qvs.set)
         self.queue.pack(side="left", fill="both", expand=True)
@@ -412,17 +687,17 @@ class App(tk.Tk):
         left = ttk.Frame(mid)
         left.pack(side="left", fill="both", expand=True)
 
-        info_box = ttk.LabelFrame(left, text="视频信息", padding=8)
+        info_box = ttk.LabelFrame(left, text="视频信息", padding=10)
         info_box.pack(fill="x")
 
         # 封面：用固定像素的 Frame 容器（Label 的 width/height 在纯文字时是字符/行数单位，
         # 直接在 Label 上设像素尺寸会把整块布局撑爆）
         thumb_wrap = tk.Frame(info_box, width=int(200 * self.dpi_scale),
-                              height=int(112 * self.dpi_scale), bg="#F0F0F0",
-                              highlightthickness=1, highlightbackground="#CCCCCC")
-        thumb_wrap.pack(side="left", padx=(0, 10))
+                              height=int(112 * self.dpi_scale), bg=UI_SOFT,
+                              highlightthickness=1, highlightbackground=UI_BORDER)
+        thumb_wrap.pack(side="left", padx=(0, 12))
         thumb_wrap.pack_propagate(False)   # 保持 200x112，不被内容撑开
-        self.thumb = tk.Label(thumb_wrap, text="", bg="#F0F0F0")
+        self.thumb = tk.Label(thumb_wrap, text="", bg=UI_SOFT)
         self.thumb.pack(fill="both", expand=True)
         self._thumb_img = None   # 保持引用，防止被 GC
 
@@ -433,13 +708,13 @@ class App(tk.Tk):
         self.dur_var = tk.StringVar(value="")
 
         self.title_lbl = ttk.Label(meta, textvariable=self.title_var,
-                                   font=(UI_FONT, 11, "bold"),
+                                   font=(UI_FONT, 12, "bold"),
                                    wraplength=int(430 * self.dpi_scale), justify="left")
         self.title_lbl.pack(anchor="w")
-        self.uploader_lbl = ttk.Label(meta, textvariable=self.uploader_var, foreground="#666",
+        self.uploader_lbl = ttk.Label(meta, textvariable=self.uploader_var, foreground=UI_MUTED,
                                       wraplength=int(430 * self.dpi_scale), justify="left")
-        self.uploader_lbl.pack(anchor="w", pady=(6, 0))
-        ttk.Label(meta, textvariable=self.dur_var, foreground="#666").pack(anchor="w")
+        self.uploader_lbl.pack(anchor="w", pady=(8, 0))
+        ttk.Label(meta, textvariable=self.dur_var, foreground=UI_MUTED).pack(anchor="w", pady=(2, 0))
 
         # 标题宽度跟随信息区实际宽度，避免换行后又被裁掉
         def _resize_meta(e=None):
@@ -489,37 +764,38 @@ class App(tk.Tk):
         vs.pack(side="right", fill="y")
 
         # 底部：主操作 + 进度（side="bottom" 先占位，避免被上方 expand 控件挤出窗口）
-        bottom = ttk.Frame(self, padding=(10, 4, 10, 8))
+        bottom = ttk.Frame(self, padding=(14, 8, 14, 8))
         bottom.pack(side="bottom", fill="x")
 
         self.btn_download = ttk.Button(bottom, text="下载这个视频", command=self.download,
-                                       width=16, state="disabled")
+                                       width=16, state="disabled", style="Accent.TButton")
         self.btn_download.pack(side="left")
 
         self.btn_cancel = ttk.Button(bottom, text="停止", width=6, command=self.cancel,
                                      state="disabled")
-        self.btn_cancel.pack(side="left", padx=(6, 8))
+        self.btn_cancel.pack(side="left", padx=(8, 8))
 
         # 打开下载文件夹：有刚下好的文件就选中它，否则直接打开「保存到」目录
         self.btn_open_dir = ttk.Button(bottom, text="打开文件夹", width=11,
                                        command=self.open_download_dir)
-        self.btn_open_dir.pack(side="left", padx=(0, 12))
+        self.btn_open_dir.pack(side="left", padx=(0, 14))
 
         self.pbar = ttk.Progressbar(bottom, mode="determinate", maximum=100)
-        self.pbar.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.pbar.pack(side="left", fill="x", expand=True, padx=(0, 12))
 
         self.status_var = tk.StringVar(value="就绪")
-        ttk.Label(bottom, textvariable=self.status_var, width=34, anchor="w").pack(side="left")
+        ttk.Label(bottom, textvariable=self.status_var, width=34, anchor="w",
+                  style="Muted.TLabel").pack(side="left")
 
         # 底部输出路径（可点击打开）
-        self.path_bar = tk.Label(self, text="", anchor="w", fg="#0B5394",
-                                 font=(UI_FONT, 9), cursor="hand2", padx=10)
+        self.path_bar = tk.Label(self, text="", anchor="w", fg=UI_ACCENT,
+                                 bg=UI_BG, font=(UI_FONT, 9), cursor="hand2", padx=14, pady=2)
         self.path_bar.pack(side="bottom", fill="x")
         self.path_bar.bind("<Button-1>", self._open_last_file)
         self._last_file = None
 
         # 中部：左右分栏 —— 最后才 pack，独占剩余空间
-        self.mid.pack(fill="both", expand=True, padx=10, pady=(4, 0))
+        self.mid.pack(fill="both", expand=True, padx=14, pady=(6, 0))
 
         # 菜单/快捷键：macOS 用 Command+V，Windows 用 Ctrl+V
         if IS_MAC:
@@ -582,12 +858,12 @@ class App(tk.Tk):
         save_config(self.cfg)
 
     def show_banner(self, msg, level="warn"):
-        colors = {"warn": ("#FFF4CE", "#7A4F00"), "err": ("#FDE7E9", "#A4262C"),
-                  "info": ("#E8F4FF", "#0B5394")}
+        colors = {"warn": ("#FEF3C7", "#92400E"), "err": ("#FEE2E2", "#991B1B"),
+                  "info": ("#E0F2FE", "#075985")}
         bg, fg = colors.get(level, colors["warn"])
         self.banner.configure(text=msg, bg=bg, fg=fg)
         if not self.banner.winfo_ismapped():
-            self.banner.pack(fill="x", padx=10, pady=(0, 4), after=self.url_entry.master)
+            self.banner.pack(fill="x", padx=14, pady=(0, 6), after=self.url_entry.master)
 
     def clear_banner(self):
         if self.banner.winfo_ismapped():
@@ -617,6 +893,7 @@ class App(tk.Tk):
         self.status_var.set("解析中…")
         # 每个新链接重新判断要不要 cookies（上个视频可能已把它排除）
         self._no_cookies_for_this = False
+        self._resolve_quality = self.quality_var.get()
         # 网络慢时解析要十几秒，光靠底部小字容易被当成没反应，这里给明确提示
         self.show_banner("正在解析视频信息…（网络慢时要等十几秒，别急）", "info")
         threading.Thread(target=self._resolve_worker, args=(url,), daemon=True).start()
@@ -636,9 +913,10 @@ class App(tk.Tk):
             return bool(self.cfg.get("use_proxy_bilibili", False)) and bool(self.cfg.get("proxy"))
         return bool(self.cfg.get("use_proxy")) and bool(self.cfg.get("proxy"))
 
-    def _base_args(self, url, use_cookies=True):
+    def _base_args(self, url, use_cookies=True, client=None):
         args = list(self.ytdlp_cmd)
         args += ["--no-warnings", "--no-playlist"]
+        use_ck = bool(use_cookies and self._cookies_active(url))
         if self._want_proxy(url):
             args += ["--proxy", f"http://{self.cfg['proxy']}"]
         if self.ffmpeg_dir:
@@ -648,9 +926,90 @@ class App(tk.Tk):
         # （账号地区/年龄设置），实测同一视频带 cookies 失败、不带则正常，
         # 所以失败时会自动去掉 cookies 重试一次。
         cf = self._cookies_file_for(url)
-        if use_cookies and self._cookies_active(url):
+        if use_ck:
             args += ["--cookies", cf]
+        if site(url) == "youtube":
+            # 2026 起 YouTube 的 JS challenge 不解决就拿不到 1440P/4K 格式；
+            # yt-dlp 默认只启用 deno，这里把本机找到的 Deno/Node 等都显式启用。
+            for rt in find_js_runtimes():
+                args += ["--js-runtimes", rt]
+            if client:
+                args += ["--extractor-args", f"youtube:player_client={client}"]
+            else:
+                # 带 cookies 时 yt-dlp 默认把 web_embedded 排在前面（最高 1080P）；
+                # 明确指定客户端顺序：visionos 通常能给出 1440P/4K 完整格式，
+                # 其余几个只在它不可用时兜底。
+                args += ["--extractor-args",
+                         "youtube:player_client=visionos,tv_downgraded,web_embedded,web_safari,web"]
         return args
+
+    @staticmethod
+    def _max_video_height(info):
+        best = 0
+        for f in (info or {}).get("formats") or []:
+            if (f.get("vcodec") or "none") == "none":
+                continue
+            try:
+                best = max(best, int(f.get("height") or 0))
+            except (TypeError, ValueError):
+                pass
+        return best
+
+    def _resolve_info_try(self, url, **kwargs):
+        """按当前 _base_args 解析一次，返回 info 或 None。"""
+        args = self._base_args(url, **kwargs) + ["-J", "--no-flat-playlist", url]
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=120, env=subprocess_env())
+        except Exception:
+            return None
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def _maybe_upgrade_youtube_info(self, url, info):
+        """请求高分辨率但 YouTube 本次只返回 1080P 及以下时，重试解析。
+
+        带账号时某些客户端（如 web_embedded）最高只给 1080P；网络抖动/限流
+        也会让同一视频的格式列表残缺。这里先去掉 cookies 重试，再带 cookies
+        重试；拿到更高分辨率的格式列表就替换。视频本身最高只有 1080P 时只是
+        多解析一两次，结果不变。
+        """
+        if site(url) != "youtube":
+            return info
+        want = getattr(self, "_resolve_quality", "") or ""
+        if want == "最佳":
+            target = None
+        elif want.isdigit() and int(want) >= 1440:
+            target = int(want)
+        else:
+            return info
+
+        def _enough(height):
+            return height >= 1440 if target is None else height >= target
+
+        best, best_h, best_no_ck = info, self._max_video_height(info), False
+        if _enough(best_h):
+            return best
+        alt_nc = None
+        if self._cookies_active(url):
+            alt_nc = self._resolve_info_try(url, use_cookies=False)
+            h = self._max_video_height(alt_nc) if alt_nc else 0
+            if h > best_h:
+                best, best_h, best_no_ck = alt_nc, h, True
+                if _enough(best_h):
+                    self._no_cookies_for_this = True
+                    return best
+        alt = self._resolve_info_try(url)
+        h = self._max_video_height(alt) if alt else 0
+        if h > best_h:
+            best, best_h, best_no_ck = alt, h, False
+        # 记住最终选中的解析结果是否要带 cookies，下载时保持一致
+        self._no_cookies_for_this = best_no_ck
+        return best
 
     def _resolve_worker(self, url):
         args = self._base_args(url) + ["-J", "--no-flat-playlist", url]
@@ -690,6 +1049,7 @@ class App(tk.Tk):
         except json.JSONDecodeError as e:
             self.post(lambda: self._resolve_fail(f"解析返回异常：{e}"))
             return
+        info = self._maybe_upgrade_youtube_info(url, info)
         self.post(lambda: self._resolve_ok(url, info))
 
     def _pretty_error(self, stderr, url=""):
@@ -721,8 +1081,8 @@ class App(tk.Tk):
             return "这个链接 yt-dlp 不支持，或格式不对。请确认是具体视频页面的地址。"
 
         if "Requested format is not available" in s:
-            return ("YouTube 没给出你要的清晰度/编码（限流时常见）。\n"
-                    "程序会自动用保底格式重试；若仍失败，等几分钟再试，或把清晰度调低一档。")
+            return ("该站点这次没给出所选清晰度的格式（YouTube 限流或解析结果残缺时常见）。\n"
+                    "程序不会悄悄降级到低分辨率：请稍后重试，或手动把清晰度调低一档。")
         if "Sign in to confirm" in s or "not a bot" in s:
             return ("YouTube 判定这个 IP 可疑（不是链接问题）。\n"
                     "① 设置里换一条代理（当前 {p}）——换 VPN 节点最容易解决；\n"
@@ -911,7 +1271,23 @@ class App(tk.Tk):
             return
         Path(outdir).mkdir(parents=True, exist_ok=True)
 
-        iid = self.queue.insert("", "end", values=(title[:60], "0%", "准备中"))
+        # YouTube 选了数字清晰度但本次解析到的格式列表最高都不到这个数：
+        # 常见于限流/解析残缺。直接拦下并说明，不要下完低分辨率还标记“完成”。
+        if site(url) == "youtube":
+            q = (self.quality_var.get() or "").strip()
+            if q.isdigit():
+                avail = self._max_video_height(self.current_info.get("info") or {})
+                req = int(q)
+                if 0 < avail < req:
+                    self.show_banner(
+                        f"该视频本次解析到的最高分辨率只有 {avail}P，低于所选的 {req}P。\n"
+                        "可能是 YouTube 限流导致格式列表残缺。请稍后重新解析，"
+                        "或把清晰度改到「最佳」/更低一档再下载（程序不会悄悄降级）。", "err")
+                    self.status_var.set("清晰度不足")
+                    return
+
+        iid = self.queue.insert("", "end", values=(title[:60], "0%", "准备中"),
+                                tags=("run",))
         self.rows[iid] = {"title": title, "path": outdir, "url": url}
         self.queue.selection_set(iid)
 
@@ -944,27 +1320,71 @@ class App(tk.Tk):
         # 阶段一：只下音视频主体。字幕单独走 _attach_subs ——
         # 之前把字幕和主体放在一条命令里，YouTube 给字幕回 429 会让整个下载
         # 判成失败（视频其实已经下好了），这是必须拆开的原因。
-        args = self._build_download_args(url, outdir, with_subs=False)
         before_files = {p.name for p in Path(outdir).iterdir()} if Path(outdir).is_dir() else set()
         started = time.time()
-        ok, errors = self._run_download(args, iid)
+        # 用解析时保存的 info JSON 下载，不再重新解析格式列表：
+        # YouTube 同一视频两次解析偶尔会从 4K 列表退化成只有 1080P/360P，
+        # 重新解析按排序可能悄悄下成低分辨率；用解析结果则所见即所得。
+        info_path = None
+        cur = self.current_info or {}
+        if cur.get("url") == url and cur.get("info"):
+            try:
+                fd, tmp = tempfile.mkstemp(prefix="plume-info-", suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(cur["info"], f, ensure_ascii=False)
+                info_path = tmp
+            except Exception:
+                info_path = None
+        used_info = bool(info_path)
+        try:
+            args = self._build_download_args(url, outdir, with_subs=False, info_json=info_path)
+            ok, errors = self._run_download(args, iid)
+            if info_path and not ok:
+                # aria2c 偶尔把个别分片报成 Download aborted 后整条退出码 1，
+                # 但 .part 文件其实已保留；先用同一份解析结果断点续传重试一次，
+                # 不要马上重新解析（重新解析可能拿到残缺的 1080P 格式列表）。
+                self.post(lambda: self.show_banner(
+                    "下载连接中断，正在用同一解析结果断点续传重试…", "info"))
+                ok, errors = self._run_download(
+                    self._build_download_args(url, outdir, with_subs=False, info_json=info_path), iid)
+            if info_path and not ok:
+                # 某些代理会反复掐断 aria2c 的多连接/TLS；改用 yt-dlp 内置单连接
+                # 下载器，按同一份解析结果从头下载，仍不重新解析格式列表。
+                self.post(lambda: self._set_progress(iid, 0))
+                self.post(lambda: self.show_banner(
+                    "aria2c 连接被代理中断，改用内置下载器重新下载…", "info"))
+                ok, errors = self._run_download(
+                    self._build_download_args(url, outdir, with_subs=False,
+                                              info_json=info_path, native=True, restart=True), iid)
+        finally:
+            if info_path:
+                try:
+                    os.unlink(info_path)
+                except OSError:
+                    pass
+
+        # 同一解析结果重试后仍失败（比如直链过期）：重新解析一次再下
+        if used_info and not ok:
+            self.post(lambda: self._set_progress(iid, 0))
+            self.post(lambda: self.show_banner("解析缓存已失效，正在重新解析后重试…", "info"))
+            ok, errors = self._run_download(
+                self._build_download_args(url, outdir, with_subs=False), iid)
 
         # 机器人校验/限流：换 player_client 重试一次（仅 YouTube 有这个概念）
         if not ok and site(url) == "youtube" and any(k in errors for k in
                           ("Sign in to confirm", "not a bot", "HTTP Error 429")):
             self.post(lambda: self._set_progress(iid, 0))
             self.post(lambda: self.show_banner("第一次被 YouTube 拦了，正在换线路重试…", "info"))
+            # 保持能拿到 1440P/4K 的客户端顺序（visionos 在前），不要换成
+            # 只给 1080P 的 web_embedded，否则会静默降级
             ok, errors = self._run_download(
-                self._build_download_args(url, outdir, client="web_embedded", with_subs=False), iid)
+                self._build_download_args(
+                    url, outdir,
+                    client="tv_downgraded,visionos,web_embedded,web_safari,web",
+                    with_subs=False), iid)
 
-        # 限流时格式列表会残缺 → 用不限高度/编码的保底格式再试一次，
-        # 宁可下低分辨率，也不要直接报 Requested format is not available
-        if not ok and "Requested format is not available" in errors:
-            self.post(lambda: self.show_banner(
-                "YouTube 返回的格式列表残缺（限流），改用保底格式重试…", "info"))
-            ok, errors = self._run_download(
-                self._build_download_args(url, outdir, client="web_embedded",
-                                          with_subs=False, fmt="bv*+ba/b"), iid)
+        # 注意：这里不再有「格式列表残缺就换保底格式下低分辨率」的分支。
+        # 静默降级会让用户以为下到了 1440P/4K，实际却是 360P；失败就明确报错。
 
         # cookies 反而让视频被判不可用时，去掉 cookies 重试一次
         if not ok and self._cookies_active(url) and "unavailable" in errors.lower():
@@ -1002,6 +1422,20 @@ class App(tk.Tk):
                 "常见原因：ffmpeg 缺失或中途被杀，音视频没能合并。\n"
                 f"日志：{LOG_FILE}"))
             return
+        # 下载完成后用 ffprobe 校验实际分辨率：防止“请求 1440P，实际拿到 360P”
+        # 却因进程退出码为 0 被当成完成。
+        dims = self._probe_video_height(video)
+        expected = self._expected_min_height()
+        if dims and expected and dims[1] < expected:
+            self.post(lambda v=str(video), d=dims, e=expected: self._download_done(
+                iid, False,
+                f"实际下载到的视频只有 {d[0]}×{d[1]}（{d[1]}P），低于所选清晰度（至少 {e}P）。\n"
+                "已阻止将其标记为完成，不会悄悄用低分辨率顶替。\n"
+                "常见原因：YouTube 被限流、只返回了残缺格式列表，或该视频本身没有更高清晰度。\n"
+                "请稍后重试，或把清晰度调低一档。\n"
+                f"低分辨率文件保留在：{v}\n"
+                f"日志：{LOG_FILE}", plain=True))
+            return
         self.rows[iid]["file"] = str(video)
 
         # 阶段二：字幕（尽力而为，失败不影响已完成的主体）
@@ -1010,12 +1444,40 @@ class App(tk.Tk):
 
         self.post(lambda: self._download_done(iid, True, errors))
 
+    def _size_estimate(self):
+        """估算本次要下载的音视频总大小（字节）；未知返回 None。"""
+        info = (self.current_info or {}).get("info") or {}
+        direct = info.get("filesize") or info.get("filesize_approx")
+        if direct:
+            try:
+                return int(direct)
+            except (TypeError, ValueError):
+                pass
+        fmts = info.get("formats") or []
+
+        def fsize(f):
+            try:
+                return int(f.get("filesize") or f.get("filesize_approx") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        q = self.quality_var.get()
+        limit = 10 ** 6 if q == "最佳" or not q.isdigit() else int(q)
+        vids = [f for f in fmts
+                if (f.get("vcodec") or "none") != "none" and (f.get("height") or 0) <= limit]
+        auds = [f for f in fmts
+                if (f.get("vcodec") or "none") == "none" and (f.get("acodec") or "none") != "none"]
+        total = 0
+        if vids:
+            best_v = max(vids, key=lambda f: (f.get("height") or 0, fsize(f)))
+            total += fsize(best_v)
+            if auds:
+                total += fsize(max(auds, key=fsize))
+        return total or None
+
     def _build_download_args(self, url, outdir, client=None, with_subs=True, fmt=None,
-                             unique=False, native=False):
-        args = self._base_args(url)
-        # youtube:player_client 只对 YouTube 有意义，绝不能套到 B 站/其他站点
-        if client and site(url) == "youtube":
-            args += ["--extractor-args", f"youtube:player_client={client}"]
+                             unique=False, native=False, info_json=None, restart=False):
+        args = self._base_args(url, client=client)
         args += [
             # —— 抗中断：v2rayN 这类代理容易中途断流，这几项是主要防线 ——
             "--retries", "20",              # 单文件重试次数
@@ -1025,6 +1487,9 @@ class App(tk.Tk):
             "--socket-timeout", "30",
             "--continue",                   # 断点续传（默认开启，显式声明）
         ]
+        if restart:
+            # 内置下载器回退时 .part 可能是 aria2c 预分配的空壳，必须从头下
+            args += ["--no-continue"]
         # —— 下载器选择 ——
         # YouTube 对单条 HTTP 连接有强限速。内置下载器只能单连接，
         # 实测 0.5 MiB/s；换成 aria2c 多连接后 3.0 MiB/s（约 6 倍）。
@@ -1032,8 +1497,8 @@ class App(tk.Tk):
         aria = find_aria2c()
         ca = (aria.parent / "cacert.pem") if aria else None
         if aria and aria.is_file() and not native:
-            dargs = ("-x16 -s16 -k1M --file-allocation=none "
-                     "--console-log-level=error --retry-wait=2 --max-tries=10")
+            # 按 Motrix 思路：文件大小 + 文件系统决定连接数/分片/缓存/预分配
+            dargs = aria2_transfer_args(self._size_estimate(), outdir)
             if ca and ca.is_file():
                 # 正斜杠 + 引号：路径里有空格（如 D:\InvoVault for windows）时，
                 # 不加引号会被 shlex 拆成两段，aria2c 直接退出。
@@ -1071,7 +1536,10 @@ class App(tk.Tk):
             args += ["--convert-subs", "srt"]
             if self.embed_var.get():
                 args += ["--embed-subs"]
-        args += [url]
+        if info_json:
+            args += ["--load-info-json", str(info_json)]
+        else:
+            args += [url]
         return args
 
     def _find_output_video(self, outdir, before_names, since=0):
@@ -1099,6 +1567,72 @@ class App(tk.Tk):
                 return max(cands, key=lambda f: f.stat().st_mtime)
         except Exception:
             pass
+        return None
+
+    def _expected_min_height(self):
+        """本次下载至少要达到的高度。
+
+        - YouTube 数字档位：严格按所选值校验（下载前已拦住解析结果本身不足的情况）；
+        - 其他站点（如 B 站）：按所选值与解析到的最好值取较小者，保持原有“最高可用”行为；
+        - 「最佳」：按解析到的最好值校验，防止下载阶段重新解析退化成低分辨率。
+        """
+        q = (getattr(self, "quality_var", None).get() if hasattr(self, "quality_var") else "") or ""
+        cur = self.current_info or {}
+        avail = self._max_video_height(cur.get("info") or {})
+        if q.isdigit():
+            req = int(q)
+            if site(cur.get("url", "")) == "youtube":
+                return req
+            return min(req, avail) if avail else req
+        return avail
+
+    def _probe_video_height(self, path):
+        """用 ffprobe/ffmpeg 读取成品视频的实际宽高，返回 (width, height) 或 None。"""
+        ffdir = self.ffmpeg_dir or find_ffmpeg(self.cfg)
+        exe_names = (lambda base: [base + ".exe", base]) if IS_WIN else (lambda base: [base])
+        probe = None
+        if ffdir:
+            for n in exe_names("ffprobe"):
+                p = Path(ffdir) / n
+                if p.is_file():
+                    probe = str(p)
+                    break
+        if not probe:
+            probe = shutil.which("ffprobe")
+        if probe:
+            try:
+                r = subprocess.run(
+                    [probe, "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=width,height", "-of", "json", str(path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=60, env=subprocess_env())
+                if r.returncode == 0 and r.stdout.strip():
+                    for st in (json.loads(r.stdout) or {}).get("streams") or []:
+                        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+                        if h > 0:
+                            return w, h
+            except Exception:
+                pass
+        # ffprobe 不在时退回 ffmpeg -i 的文本输出里解析分辨率
+        ff = None
+        if ffdir:
+            for n in exe_names("ffmpeg"):
+                p = Path(ffdir) / n
+                if p.is_file():
+                    ff = str(p)
+                    break
+        if not ff:
+            ff = shutil.which("ffmpeg")
+        if ff:
+            try:
+                r = subprocess.run([ff, "-hide_banner", "-i", str(path)],
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=60, env=subprocess_env())
+                m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", r.stderr or "")
+                if m:
+                    return int(m.group(1)), int(m.group(2))
+            except Exception:
+                pass
         return None
 
     def _attach_subs(self, url, outdir, iid, video_path=None):
@@ -1259,11 +1793,11 @@ class App(tk.Tk):
                 vals[2] = f"{sp}" + (f" 剩{eta}" if eta else "")
             else:
                 vals[2] = "下载中"
-            self.queue.item(iid, values=vals)
+            self.queue.item(iid, values=vals, tags=("run",))
         except tk.TclError:
             pass
 
-    def _download_done(self, iid, ok, err):
+    def _download_done(self, iid, ok, err, plain=False):
         self.downloading = False
         self.btn_download.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
@@ -1291,7 +1825,7 @@ class App(tk.Tk):
             vals = list(self.queue.item(iid, "values"))
             vals[1] = "100%" if ok else vals[1]
             vals[2] = "完成" if ok else "失败"
-            self.queue.item(iid, values=vals)
+            self.queue.item(iid, values=vals, tags=("done",) if ok else ("err",))
         except tk.TclError:
             pass
         if ok:
@@ -1303,7 +1837,10 @@ class App(tk.Tk):
                 self._last_file = f
                 self.path_bar.configure(text="📁 " + f + "   （点击打开）")
         else:
-            msg = self._pretty_error(err, (self.rows.get(iid) or {}).get("url", "")) if err else "下载失败，未知原因"
+            if err:
+                msg = err if plain else self._pretty_error(err, (self.rows.get(iid) or {}).get("url", ""))
+            else:
+                msg = "下载失败，未知原因"
             self.status_var.set("下载失败")
             self.show_banner(msg, "err")
 
@@ -1432,7 +1969,7 @@ class App(tk.Tk):
                             "「Get cookies.txt LOCALLY」导出 youtube.com 即可）。\n"
                             "B 站：直连即可；1080P+/4K、大会员、UP 主字幕\n"
                             "需要导入 bilibili.com 的登录 cookies。",
-                  foreground="#666", justify="left").grid(row=5, column=1, sticky="w", padx=6, pady=8)
+                  foreground=UI_MUTED, justify="left").grid(row=5, column=1, sticky="w", padx=6, pady=8)
 
         def ok():
             self.cfg["ffmpeg_dir"] = ff.get().strip()

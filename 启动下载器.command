@@ -1,10 +1,10 @@
 #!/bin/bash
-# 视频下载器 · macOS 双击启动（源码模式，不需要打包）
+# Plume · macOS 双击启动（源码模式，不需要打包）
 # 首次运行会自动创建虚拟环境，之后秒开。
 set -u
 cd "$(dirname "$0")" || exit 1
 
-APP_NAME="视频下载器"
+APP_NAME="Plume"
 SUPPORT="$HOME/Library/Application Support/VideoDownloader"
 VENV="$SUPPORT/venv"
 LOG="$SUPPORT/launcher.log"
