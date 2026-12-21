@@ -195,7 +195,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: plume-linux
-          path: dist/plume-${{ env.APP_VERSION }}_amd64.deb
+          path: dist/plume_${{ env.APP_VERSION }}_amd64.deb
 
   release:
     needs:
