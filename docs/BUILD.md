@@ -18,7 +18,7 @@
 
 1. `build-windows`（`windows-latest`）：下载 gyan.dev ffmpeg 与 Deno Windows 版，PyInstaller 打包，冒烟测试 `Plume.exe --ytdlp --version` 与内置 Deno，产出 `plume-1.2.0-windows.zip`。
 2. `build-macos`（`macos-15-intel`）：安装 python.org 带 Tk 的 Python 3.12，运行 `build_mac.command`，冒烟测试 `--ytdlp --version` 与内置 Deno/ffmpeg，用 `ditto` 打包 `plume-1.2.0-macos-x64.zip`。
-3. `build-linux`（`ubuntu-22.04`）：通过 deadsnakes PPA 安装带 Tk 的 Python 3.12（yt-dlp 2026.12.12 要求 Python 3.11+），运行 `build_linux_deb.sh`，解包检查 `.deb` 并冒烟测试 `--ytdlp --version` 与内置 Deno，产出 `plume_1.2.0_amd64.deb`。
+3. `build-linux`（`ubuntu-22.04`）：通过 deadsnakes PPA 安装带 Tk 的 Python 3.12 与 `libpython3.12`（yt-dlp 2026.12.12 要求 Python 3.11+，PyInstaller 需要共享库），运行 `build_linux_deb.sh`，解包检查 `.deb` 并冒烟测试 `--ytdlp --version` 与内置 Deno，产出 `plume_1.2.0_amd64.deb`。
 4. `release`：下载三平台 artifact，生成 `SHA256SUMS.txt`，用 `softprops/action-gh-release` 附加到同一个 Release。
 
 `.github/workflows/build-windows.yml` 仅用于 CI / 手动验证 Windows 构建，不再监听标签，也不创建 Release。
