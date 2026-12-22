@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 tag（如 v1.2.0，必须已存在）"
+        description: "要发布的 tag（如 v1.2.1，必须已存在）"
         required: true
         type: string
 
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  APP_VERSION: "1.2.0"
+  APP_VERSION: "1.2.1"
 
 permissions:
   contents: read
@@ -79,6 +79,9 @@ jobs:
             --collect-all yt_dlp `
             --collect-all yt_dlp_ejs `
             --hidden-import optparse `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import PIL.ImageTk `
+            --hidden-import PIL._imagingtk `
             --add-binary "bin/aria2c.exe;bin" `
             --add-binary "bin/deno.exe;bin" `
             --add-data "bin/cacert.pem;bin" `
@@ -237,16 +240,21 @@ jobs:
             | macOS（Intel） | `plume-${{ env.APP_VERSION }}-macos-x64.zip` | 解压得到 `Plume.app`，拖入“应用程序”；内置 ffmpeg、aria2c、Deno；Apple Silicon 通过 Rosetta 2 运行 |
             | Linux（amd64） | `plume_${{ env.APP_VERSION }}_amd64.deb` | `sudo apt install ./plume_${{ env.APP_VERSION }}_amd64.deb`；安装到 `/opt/plume`，自动依赖 ffmpeg / aria2 / xdg-utils，内置 Deno |
 
-            ### 本次更新
+            ### 本次修复
 
-            - **YouTube 1440P/4K 高清修复**：内置 `yt-dlp-ejs` 与 Deno 解 JS challenge，显式启用可用的 JS 运行时；下载后校验实际分辨率，禁止静默降级到低清晰度。
-            - **三平台同步发布**：Windows、macOS、Linux 均由同一流水线构建并附加到本 Release。
-            - **Linux 正式版**：新增 `.deb` 包、桌面菜单项与图标；打开文件/文件夹改用 `xdg-open`，界面增加 Linux 中文字体回退。
-            - **图标与品牌统一**：三平台统一使用 Plume 图标。
-            - **兼容旧配置**：bundle id 保持 `com.agatha.videodownloader`，配置目录继续使用 `VideoDownloader`，老用户升级不丢设置。
+            - **Linux / macOS 预览缩略图**：打包补齐 Pillow Tk 依赖（`PIL._tkinter_finder` 等），冻结版封面可正常显示；拉取封面优先用 `certifi` 证书并容忍截断图片。
+            - **进度条不再来回闪烁**：视频/音频分离流按文件大小加权，HLS 分片与 aria2c 进度统一汇总，进度只进不退。
+            - **Linux 任务栏图标**：修正窗口 `WM_CLASS` 与多尺寸图标，桌面/任务栏显示 Plume 叶片图标而非齿轮。
+            - **ffmpeg 路径与误报**：设置里填 `/usr/bin/ffmpeg` 或 `/usr/bin` 都能正确保存与使用，重启不丢；普通错误不再误报 ffmpeg 路径问题。
+            - **「可用格式」双击单下**：双击列表中的格式即可只下载该格式（纯视频自动配 AAC 音轨、纯音频直接下载）。
+            - **同一视频重复下载**：同名成品清晰度满足时直接复用；低于所选清晰度时另存唯一文件名重新下载，不覆盖旧文件、不关闭断点续传。
+            - **暂停 / 取消**：原「停止」改为「暂停」保留断点续传，新增「取消」结束整个下载进程并清理本次临时文件，不再偷偷重试。
+            - **aria2c exit code 1**：降低多连接并发、禁用预分配，失败后清理损坏/残留的 `.part` 与 `.aria2` 并自动改用内置下载器重下。
 
             ### 说明
 
+            - 三平台统一由同一流水线构建发布，均内置 Deno。
+            - 兼容旧配置：bundle id 保持 `com.agatha.videodownloader`，配置目录继续使用 `VideoDownloader`，升级不丢设置。
             - Windows / macOS 包未做代码签名，首次运行如遇拦截请选择“更多信息 → 仍要运行”或右键 → 打开。
             - 发布包同时附带 `SHA256SUMS.txt` 供校验。
           files: |

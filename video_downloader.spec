@@ -8,6 +8,8 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 hiddenimports = collect_submodules("yt_dlp")
 # YouTube 的 JS challenge（1440P/4K 需要）由 yt-dlp-ejs 提供，它的 .js 是数据文件
 hiddenimports += collect_submodules("yt_dlp_ejs")
+# 冻结后 ImageTk.PhotoImage 依赖该模块；PyInstaller 默认 hook 不会收进来
+hiddenimports += ["PIL._tkinter_finder", "PIL.ImageTk", "PIL._imagingtk"]
 datas = collect_data_files("yt_dlp_ejs")
 
 # build_mac.command 会把 ffmpeg / ffprobe / aria2c / deno 放进 build_bin/
@@ -75,8 +77,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Plume",
         "CFBundleDisplayName": "Plume",
-        "CFBundleShortVersionString": "1.2.0",
-        "CFBundleVersion": "1.2.0",
+        "CFBundleShortVersionString": "1.2.1",
+        "CFBundleVersion": "1.2.1",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "11.0",
         "LSApplicationCategoryType": "public.app-category.utilities",

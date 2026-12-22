@@ -9,6 +9,10 @@ hiddenimports = collect_submodules("yt_dlp")
 # YouTube 的 JS challenge（1440P/4K 需要）由 yt-dlp-ejs 提供，它的 .js 是数据文件
 hiddenimports += collect_submodules("yt_dlp_ejs")
 hiddenimports += ["optparse"]
+# Pillow 的 Tk 绑定：PyInstaller 的 hook-PIL 会排除 tkinter 相关模块，
+# 冻结后创建 ImageTk.PhotoImage 会报 No module named 'PIL._tkinter_finder'，
+# 导致 Linux/macOS 预览缩略图始终空白。
+hiddenimports += ["PIL._tkinter_finder", "PIL.ImageTk", "PIL._imagingtk"]
 datas = collect_data_files("yt_dlp_ejs")
 datas += [("assets/PlumeIcon.png", "assets")]
 

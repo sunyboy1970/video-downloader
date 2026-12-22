@@ -16,6 +16,7 @@ import re
 import json
 import queue
 import shutil
+import signal
 import tempfile
 import threading
 import subprocess
@@ -38,7 +39,11 @@ RES_DIR = Path(getattr(sys, "_MEIPASS", SCRIPT_DIR))
 
 
 def apply_window_icon(window):
-    """Windows 用 .ico，Linux 用 PNG 设置窗口图标；macOS 由 .app 包图标决定。"""
+    """Windows 用 .ico；Linux 用不超过 128px 的 PNG 设置 _NET_WM_ICON；macOS 由 .app 图标决定。
+
+    Tk 在 X11 上写 _NET_WM_ICON 时，过大的图（如 256/1024px）会静默失败、属性为空，
+    桌面就把窗口显示成默认的齿轮图标。这里把源图缩到 128/64/32px 再交给 Tk。
+    """
     if IS_MAC:
         return
     if IS_WIN:
@@ -54,14 +59,25 @@ def apply_window_icon(window):
     # Linux：Tk 支持 iconphoto，使用随包携带的 Plume PNG 图标
     for icon_path in (RES_DIR / "assets" / "PlumeIcon.png",
                       SCRIPT_DIR / "assets" / "PlumeIcon.png"):
-        if icon_path.is_file():
-            try:
-                photo = tk.PhotoImage(file=str(icon_path))
-                window.iconphoto(True, photo)
-                window._plume_icon_photo = photo  # 防止被垃圾回收
-            except (tk.TclError, OSError):
-                pass
-            break
+        if not icon_path.is_file():
+            continue
+        try:
+            base = tk.PhotoImage(file=str(icon_path))
+            photos = []
+            for target in (128, 64, 32):
+                factor = max(1, int(round(max(base.width(), base.height()) / target)))
+                try:
+                    photos.append(base.subsample(factor))
+                except tk.TclError:
+                    pass
+            photos = [p for p in photos if p.width() <= 128 and p.height() <= 128]
+            if photos:
+                window.iconphoto(True, *photos)
+                # 同时保留源图与缩放图引用，防止被垃圾回收
+                window._plume_icon_photos = [base] + photos
+        except (tk.TclError, OSError):
+            pass
+        break
 
 
 def configure_platform_fonts():
@@ -112,7 +128,7 @@ if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 APP_TITLE = f"Plume · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
@@ -205,18 +221,14 @@ def aria2_transfer_args(size_bytes=None, outdir=None):
         conns, min_split, cache = 32, 10 * mb, 64 * mb
     else:
         conns, min_split, cache = 64, 20 * mb, 64 * mb
-    # 视频站单服务器普遍限连接数；同时 aria2 要求 -x 与 -s 匹配，16 路是稳妥上限
-    conns = min(conns, 16)
-    if IS_MAC:
-        alloc = "none"          # APFS SSD：Motrix 默认不做预分配
-    elif network_fs or fs in ("vfat", "exfat"):
-        alloc = "none"
-    elif IS_WIN:
-        alloc = "none" if tier == "small" else "prealloc"
-    elif fs in ("ext4", "xfs", "btrfs", "bcachefs"):
-        alloc = "none" if tier == "small" else "falloc"
-    else:
-        alloc = "none" if tier == "small" else "prealloc"
+    # 视频站/代理对单服务器并发连接很敏感：16 路多连接经代理时经常被中途掐断，
+    # aria2c 任一路失败就整条以 exit code 1 退出。降到 8 路仍明显快于内置下载器，
+    # 但连接被重置的概率低得多。
+    conns = min(conns, 8)
+    # 不预分配：falloc/prealloc 在磁盘紧张、FAT/exFAT/网络盘或异常退出后会留下
+    # 长度等于全文件但内容为空壳的 .part，导致后续续传/改用内置下载器时出错。
+    # aria2c 自己默认 --file-allocation=prealloc，yt-dlp 默认 none，这里显式 none。
+    alloc = "none"
     return (
         f"-x{conns} -s{conns} -k{min_split // mb}M --disk-cache={cache // mb}M "
         f"--file-allocation={alloc} --http-accept-gzip=false --remote-time=true "
@@ -232,6 +244,9 @@ def load_config():
             cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
     except Exception:
         pass
+    # 兼容旧版本里保存成 "/usr/bin/ffmpeg" 这类可执行文件路径的写法
+    if cfg.get("ffmpeg_dir"):
+        cfg["ffmpeg_dir"] = ffmpeg_dir_from_setting(cfg["ffmpeg_dir"])
     return cfg
 
 
@@ -246,15 +261,36 @@ def ffmpeg_names():
     return ["ffmpeg.exe"] if IS_WIN else ["ffmpeg"]
 
 
+def ffmpeg_dir_from_setting(value):
+    """把用户填写的 ffmpeg 设置规范成目录：既接受 /usr/bin/ffmpeg 也接受 /usr/bin。"""
+    raw = str(value or "").strip().strip('"')
+    if not raw:
+        return ""
+    p = Path(os.path.expanduser(raw))
+    try:
+        if p.is_file():
+            return str(p.parent)
+    except OSError:
+        pass
+    # 文件暂不存在但明确写的是 ffmpeg 可执行文件名时，也按“所在目录”处理
+    if p.name.lower() in ("ffmpeg", "ffmpeg.exe"):
+        return str(p.parent)
+    return raw
+
+
 def find_ffmpeg(cfg):
     """返回包含 ffmpeg 的目录；找不到返回 None。
 
-    顺序：设置里的目录 → 程序自带 bin/ → PATH → 各平台常见安装位置。
+    顺序：设置里的路径（目录或 ffmpeg 可执行文件均可） → 程序自带 bin/ →
+    PATH → 各平台常见安装位置。
     macOS 打包后 ffmpeg 就在 .app 的 Resources/bin 里（RES_DIR/bin）。
     """
     cands = []
     if cfg.get("ffmpeg_dir"):
-        base = Path(os.path.expanduser(cfg["ffmpeg_dir"]))
+        raw_dir = ffmpeg_dir_from_setting(cfg["ffmpeg_dir"])
+        base = Path(os.path.expanduser(raw_dir))
+        # 用户直接填了可执行文件路径（例如 /usr/bin/ffmpeg）时优先用它本身
+        cands.append(base)
         for n in ffmpeg_names():
             cands.append(base / n)
     for d in (RES_DIR / "bin", RES_DIR, SCRIPT_DIR / "bin", SCRIPT_DIR):
@@ -276,6 +312,7 @@ def find_ffmpeg(cfg):
     for c in cands:
         try:
             if c.is_file():
+                # 若命中的正是目录下/设置里给出的 ffmpeg 文件，返回它所在目录
                 return str(c.parent)
         except OSError:
             continue
@@ -359,6 +396,145 @@ def find_ytdlp():
     if exe.is_file() and exe.stat().st_size > 1_000_000:
         return [str(exe)], "内置 exe"
     return [sys.executable, "-m", "yt_dlp"], "Python 模块"
+
+
+# ---------- 下载进度聚合与任务状态 ----------
+
+class ProgressTracker:
+    """把 yt-dlp / aria2c 的进度行聚合成单调递增的总体百分比。
+
+    yt-dlp 在 HLS/分片下载时会因为总大小估算变化而输出上下跳动的百分比
+    （例如 frag 0/159 先报 100%，frag 1 又跳回 0.3%）；多格式（视频+音频）
+    时第二路还会从 0% 重新开始。这里按格式大小加权聚合，并在单个文件内
+    保持单调不回退，避免进度条来回闪烁。
+    """
+
+    def __init__(self, info=None):
+        self.info = info or {}
+        self.formats = {}
+        for f in self.info.get("formats") or []:
+            fid = str(f.get("format_id") or "")
+            if fid:
+                self.formats[fid] = f
+        self.weights = [1.0]
+        self.file_pcts = [0.0]
+        self.file_index = 0
+        self.seen_destination = 0
+        self.started = False
+
+    def _weight_for(self, fid):
+        f = self.formats.get(fid) or {}
+        try:
+            size = float(f.get("filesize") or f.get("filesize_approx") or 0)
+        except (TypeError, ValueError):
+            size = 0.0
+        if size > 0:
+            return size
+        # 没有大小信息时按码率×时长粗略估算；再不行权重设为 1
+        try:
+            dur = float(self.info.get("duration") or 0)
+            tbr = float(f.get("tbr") or f.get("abr") or 0)
+            if dur > 0 and tbr > 0:
+                return dur * tbr * 125.0
+        except (TypeError, ValueError):
+            pass
+        return 1.0
+
+    def set_formats(self, ids):
+        parts = [p.strip() for p in str(ids).split("+") if p.strip()]
+        if not parts:
+            return
+        self.weights = [self._weight_for(p) for p in parts]
+        old = self.file_pcts
+        self.file_pcts = [0.0] * len(parts)
+        for i in range(min(len(old), len(self.file_pcts))):
+            self.file_pcts[i] = old[i]
+
+    def on_destination(self):
+        if self.seen_destination > 0:
+            # 开始下载下一个文件：上一个文件必然已经完成
+            self.file_pcts[self.file_index] = 100.0
+            self.file_index += 1
+            if self.file_index >= len(self.file_pcts):
+                self.file_pcts.append(0.0)
+                self.weights.append(1.0)
+        self.seen_destination += 1
+        self.started = True
+
+    def update(self, pct, frag_done=None, frag_total=None):
+        try:
+            pct = max(0.0, min(100.0, float(pct)))
+        except (TypeError, ValueError):
+            return self.aggregate()
+        if frag_done is not None and frag_total:
+            try:
+                done, total = int(frag_done), int(frag_total)
+                if total > 0:
+                    # frag_done 是已完成分片数；同一分片内的原始百分比最多推到
+                    # 该分片的 95%，避免初始“100% of 1KiB”把进度瞬间拉到 100。
+                    if done >= total:
+                        cap = 100.0
+                    else:
+                        cap = (max(0, done) + 0.95) * 100.0 / total
+                    pct = min(pct, cap)
+            except (TypeError, ValueError):
+                pass
+        cur = max(self.file_pcts[self.file_index], pct)
+        self.file_pcts[self.file_index] = cur
+        self.started = True
+        return self.aggregate()
+
+    def aggregate(self):
+        total_w = sum(self.weights) or 1.0
+        done = 0.0
+        for i, p in enumerate(self.file_pcts):
+            w = self.weights[i] if i < len(self.weights) else 1.0
+            done += w * p
+        return done / total_w
+
+
+class DownloadJob:
+    """一次下载任务的状态：取消/暂停事件、当前子进程、临时信息与进度。"""
+
+    def __init__(self, iid, url, outdir, fmt=None, selected_format=None,
+                 expected_height=0):
+        self.iid = iid
+        self.url = url
+        self.outdir = outdir
+        self.fmt = fmt
+        self.selected_format = selected_format
+        self.audio_only = bool(
+            selected_format
+            and (selected_format.get("vcodec") or "none") == "none"
+            and (selected_format.get("acodec") or "none") not in ("none", ""))
+        self.expected_height = int(expected_height or 0)
+        self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.proc_lock = threading.Lock()
+        self.proc = None
+        self.before_files = set()
+        self.started = time.time()
+        self.progress_pct = 0.0
+        self.paused = False
+        self.tpl_index = 0
+        self.used_existing = False
+        self.destinations = []
+
+    def output_template(self):
+        """计算本次任务的输出文件名模板；需要避开同名冲突时递增后缀。"""
+        if not self.selected_format:
+            if self.tpl_index <= 0:
+                return None
+            label = (f"{self.expected_height}p" if self.expected_height else "新文件")
+            if self.tpl_index > 1:
+                label += f"-{self.tpl_index}"
+        else:
+            fid = re.sub(r"[^0-9A-Za-z_.-]+", "_",
+                         str(self.selected_format.get("format_id") or "fmt"))
+            label = f"f{fid}"
+            if self.tpl_index > 0:
+                label += f"-{self.tpl_index + 1}"
+        return "%(title).110B [%(id)s " + label + "].%(ext)s"
 
 
 def popen_kwargs():
@@ -474,7 +650,9 @@ def subprocess_env():
 class App(tk.Tk):
     def __init__(self):
         enable_dpi_awareness()
-        super().__init__()
+        # WM_CLASS 固定为 plume/Plume：与 Linux 的 StartupWMClass=Plume 对应，
+        # 否则 GNOME 等桌面会把窗口当成无主 Tk 程序，显示默认齿轮图标。
+        super().__init__(className="Plume")
         configure_platform_fonts()
         self.cfg = load_config()
         self.title(APP_TITLE)
@@ -503,6 +681,7 @@ class App(tk.Tk):
         self.ffmpeg_dir = find_ffmpeg(self.cfg)
         self.current_info = None
         self.downloading = False
+        self._job = None
         self.rows = {}          # iid -> dict
         self._after_id = None
         self._ui_queue = queue.Queue()   # 工作线程 → 主线程 的 UI 更新
@@ -676,6 +855,8 @@ class App(tk.Tk):
         self.queue.tag_configure("run", foreground=UI_ACCENT)
         self.queue.tag_configure("done", foreground=UI_SUCCESS)
         self.queue.tag_configure("err", foreground=UI_DANGER)
+        self.queue.tag_configure("paused", foreground="#B45309")
+        self.queue.tag_configure("cancel", foreground=UI_MUTED)
         self.queue.tag_configure("odd", background="#F3F4F6")
         qvs = ttk.Scrollbar(qf, orient="vertical", command=self.queue.yview)
         self.queue.configure(yscrollcommand=qvs.set)
@@ -762,6 +943,7 @@ class App(tk.Tk):
         self.fmt_tree.configure(yscrollcommand=vs.set)
         self.fmt_tree.pack(side="left", fill="both", expand=True)
         vs.pack(side="right", fill="y")
+        self.fmt_tree.bind("<Double-1>", self.on_format_double)
 
         # 底部：主操作 + 进度（side="bottom" 先占位，避免被上方 expand 控件挤出窗口）
         bottom = ttk.Frame(self, padding=(14, 8, 14, 8))
@@ -771,9 +953,13 @@ class App(tk.Tk):
                                        width=16, state="disabled", style="Accent.TButton")
         self.btn_download.pack(side="left")
 
-        self.btn_cancel = ttk.Button(bottom, text="停止", width=6, command=self.cancel,
+        self.btn_pause = ttk.Button(bottom, text="暂停", width=6, command=self.toggle_pause,
+                                    state="disabled")
+        self.btn_pause.pack(side="left", padx=(8, 0))
+
+        self.btn_cancel = ttk.Button(bottom, text="取消", width=6, command=self.cancel_download,
                                      state="disabled")
-        self.btn_cancel.pack(side="left", padx=(8, 8))
+        self.btn_cancel.pack(side="left", padx=(6, 8))
 
         # 打开下载文件夹：有刚下好的文件就选中它，否则直接打开「保存到」目录
         self.btn_open_dir = ttk.Button(bottom, text="打开文件夹", width=11,
@@ -1112,8 +1298,32 @@ class App(tk.Tk):
                     "程序已自动换唯一文件名重试；若仍失败，请关闭占用该文件的程序，"
                     "或在设置里换一个保存目录。\n"
                     f"日志：{LOG_FILE}")
-        if "ffmpeg" in s.lower():
+        if "aria2c exited with code" in s or "errorCode=" in s:
+            if "errorcode=2" in s.lower() or "timeout" in s.lower():
+                return ("aria2c 下载超时（连接被代理或服务器中断），内置下载器重试也未能完成。\n"
+                        "请检查代理是否稳定、稍后重试；若反复出现，可在设置里换一个代理节点。\n"
+                        f"日志：{LOG_FILE}")
+            return ("aria2c 下载失败（多连接被代理/服务器中途掐断，或残留的断点控制文件不兼容）。\n"
+                    "程序已自动清理临时文件并改用内置下载器重试；若仍失败，请检查代理稳定性后重试。\n"
+                    f"日志：{LOG_FILE}")
+        low = s.lower()
+        # 只匹配真正的 ffmpeg 缺失/路径无效报错；不要因为合并日志里出现
+        # "ffmpeg" 字样（例如 "has already been downloaded" 后的后处理失败）
+        # 就一律误报成路径问题。
+        ffmpeg_path_error = (
+            "ffmpeg not found" in low
+            or "ffprobe not found" in low
+            or ("ffmpeg-location" in low and any(k in low for k in (
+                "does not exist", "not found", "no such file", "is not a directory",
+                "invalid", "not a valid")))
+            or ("postprocessing" in low and "ffmpeg" in low and "not found" in low)
+        )
+        if ffmpeg_path_error:
             return "ffmpeg 路径有问题，请在设置里重新指定 ffmpeg 所在目录。"
+        if "ffmpeg" in low and ("exited with code" in low or "conversion failed" in low):
+            return ("ffmpeg 合并/转换音视频失败（不是 ffmpeg 路径缺失）。\n"
+                    "请检查磁盘空间与目标文件是否被占用，或查看日志："
+                    f"{LOG_FILE}")
 
         # 兜底：取最后一条 ERROR 行，原样给出，不要瞎猜
         for line in reversed(s.splitlines()):
@@ -1141,10 +1351,14 @@ class App(tk.Tk):
         for f in info.get("formats") or []:
             vcodec = f.get("vcodec") or "none"
             acodec = f.get("acodec") or "none"
-            if vcodec == "none" and acodec == "none":
-                continue
             # 只要 DASH 分离流或可播放的合并流，跳过 storyboard
             if f.get("ext") in ("mhtml", "jpg", "png"):
+                continue
+            if vcodec == "none" and acodec == "none":
+                # 编码信息未知的直链格式（如部分 HTML5/通用解析）仍是可下载成品，
+                # 按合并视频流展示；否则这些站点的“可用格式”列表会整个为空。
+                if f.get("format_id") or f.get("url"):
+                    vids.append(f)
                 continue
             (auds if vcodec == "none" else vids).append(f)
 
@@ -1196,11 +1410,26 @@ class App(tk.Tk):
         proxy = f"http://{self.cfg['proxy']}" if self._want_proxy(url) else None
 
         def work():
+            import ssl
             import urllib.request, http.client
             from io import BytesIO
             from PIL import Image, ImageFile
             ImageFile.LOAD_TRUNCATED_IMAGES = True   # 半截图也能显示
-            handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+            handlers = []
+            if proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            # 冻结包里 Python 的系统 CA 路径在 macOS/部分 Linux 上不可靠，
+            # 优先用随包携带的 certifi CA 证书。
+            try:
+                import certifi
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                try:
+                    ctx = ssl.create_default_context()
+                except Exception:
+                    ctx = None
+            if ctx is not None:
+                handlers.append(urllib.request.HTTPSHandler(context=ctx))
             opener = urllib.request.build_opener(*handlers)
             for u in urls:
                 data = b""
@@ -1250,16 +1479,52 @@ class App(tk.Tk):
 
     # ---- 下载 ----
     def download(self):
-        if not self.current_info or self.downloading:
+        self._start_download()
+
+    def on_format_double(self, event):
+        """格式表双击：只下载选中的这一条格式（视频流自动配最佳音轨）。"""
+        if self.downloading:
+            self.show_banner("已有下载任务进行中，请等待完成或取消后再单下格式。", "info")
+            return
+        if not self.current_info:
+            return
+        row = self.fmt_tree.identify_row(event.y)
+        if not row:
+            return
+        vals = self.fmt_tree.item(row, "values")
+        if not vals:
+            return
+        fid = str(vals[0])
+        formats = (self.current_info.get("info") or {}).get("formats") or []
+        fmt = next((f for f in formats if str(f.get("format_id")) == fid), None)
+        if fmt is None:
+            self.show_banner(f"找不到格式 {fid} 的解析信息，请重新解析后再试。", "warn")
+            return
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        if vcodec == "none" and acodec != "none":
+            selector = fid
+        elif vcodec != "none" and acodec == "none":
+            # 纯视频流配最佳 AAC 音轨，再合并成 mp4
+            selector = f"{fid}+ba[acodec^=mp4a]/{fid}+ba/{fid}"
+        else:
+            selector = fid
+        self._start_download(fmt=selector, selected_format=fmt)
+
+    def _start_download(self, fmt=None, selected_format=None):
+        if self.downloading:
+            self.show_banner("已有下载任务进行中，请等待完成或取消后再试。", "info")
+            return
+        if not self.current_info:
             return
         # 启动后才把 ffmpeg 放进来的情况：这里再找一次，不必重启程序
         if not self.ffmpeg_dir:
             self.ffmpeg_dir = find_ffmpeg(self.cfg)
         if not self.ffmpeg_dir:
             self.show_banner(
-                "未找到 ffmpeg：1080p 要把视频流和音频流合并成 mp4。\n"
-                "请使用完整程序包（_internal/bin 自带 ffmpeg.exe），"
-                "或在「设置 → ffmpeg 目录」指定 ffmpeg.exe 所在目录。", "err")
+                "未找到 ffmpeg：1080p 及以上通常要把视频流和音频流合并成 mp4。\n"
+                "请使用完整程序包（_internal/bin 自带 ffmpeg），"
+                "或在「设置 → ffmpeg 目录」指定 ffmpeg 所在目录（也可以直接填 ffmpeg 可执行文件路径）。", "err")
             self.status_var.set("缺少 ffmpeg")
             return
         url = self.current_info["url"]
@@ -1273,7 +1538,7 @@ class App(tk.Tk):
 
         # YouTube 选了数字清晰度但本次解析到的格式列表最高都不到这个数：
         # 常见于限流/解析残缺。直接拦下并说明，不要下完低分辨率还标记“完成”。
-        if site(url) == "youtube":
+        if not selected_format and site(url) == "youtube":
             q = (self.quality_var.get() or "").strip()
             if q.isdigit():
                 avail = self._max_video_height(self.current_info.get("info") or {})
@@ -1288,16 +1553,22 @@ class App(tk.Tk):
 
         iid = self.queue.insert("", "end", values=(title[:60], "0%", "准备中"),
                                 tags=("run",))
-        self.rows[iid] = {"title": title, "path": outdir, "url": url}
+        expected = self._expected_min_height(selected_format)
+        job = DownloadJob(iid, url, outdir, fmt=fmt, selected_format=selected_format,
+                          expected_height=expected)
+        self.rows[iid] = {"title": title, "path": outdir, "url": url,
+                          "job": job, "audio_only": job.audio_only}
+        self._job = job
         self.queue.selection_set(iid)
 
         self.downloading = True
         self.btn_download.configure(state="disabled")
+        self.btn_pause.configure(state="normal", text="暂停")
         self.btn_cancel.configure(state="normal")
         self.pbar["value"] = 0
         self.status_var.set("下载中…")
 
-        threading.Thread(target=self._download_worker, args=(url, outdir, iid), daemon=True).start()
+        threading.Thread(target=self._download_worker, args=(job,), daemon=True).start()
 
     def _quality_format(self):
         """返回 ( -f 参数, -S 排序参数 or None )。
@@ -1316,12 +1587,163 @@ class App(tk.Tk):
         # 此时自然退到 vp9/av01，而不是降低分辨率。
         return "bv*+ba[acodec^=mp4a]/bv*+ba/b", f"res:{q},codec:avc1"
 
-    def _download_worker(self, url, outdir, iid):
-        # 阶段一：只下音视频主体。字幕单独走 _attach_subs ——
-        # 之前把字幕和主体放在一条命令里，YouTube 给字幕回 429 会让整个下载
-        # 判成失败（视频其实已经下好了），这是必须拆开的原因。
-        before_files = {p.name for p in Path(outdir).iterdir()} if Path(outdir).is_dir() else set()
-        started = time.time()
+    def _wait_for_resume(self, job):
+        """暂停状态阻塞等待继续或取消；返回 True 表示已取消。"""
+        self.post(lambda: self._on_job_paused(job))
+        while job.pause_event.is_set() and not job.cancel_event.is_set():
+            time.sleep(0.1)
+        if job.cancel_event.is_set():
+            return True
+        self.post(lambda: self._on_job_resumed(job))
+        return False
+
+    def _existing_file_ok(self, path, job):
+        """判断已存在的同名成品是否能满足本次清晰度要求。"""
+        if job.audio_only:
+            return True, None
+        dims = self._probe_video_height(path)
+        if dims and job.expected_height and dims[1] < job.expected_height:
+            return False, dims
+        return True, dims
+
+    def _tracker_formats(self, job):
+        """推断本次下载会产生的格式 ID 列表，用于按大小加权聚合进度。"""
+        info = (self.current_info or {}).get("info") or {}
+        formats = info.get("formats") or []
+        avail = {str(f.get("format_id") or "") for f in formats}
+        ids = []
+        sel = job.selected_format
+        if sel:
+            fid = str(sel.get("format_id") or "")
+            if fid:
+                ids.append(fid)
+            if (sel.get("vcodec") or "none") != "none" and (sel.get("acodec") or "none") == "none":
+                auds = [f for f in formats
+                        if (f.get("vcodec") or "none") == "none"
+                        and (f.get("acodec") or "none") != "none"]
+                if auds:
+                    mp4a = [f for f in auds if str(f.get("acodec")).startswith("mp4a")]
+                    best_a = max(mp4a or auds,
+                                 key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0))
+                    if best_a.get("format_id"):
+                        ids.append(str(best_a.get("format_id")))
+        elif job.fmt:
+            m = re.match(r"^\s*([0-9A-Za-z_.-]+(?:\+[0-9A-Za-z_.-]+)*)", str(job.fmt))
+            if m:
+                parts = m.group(1).split("+")
+                if all(p in avail for p in parts):
+                    ids = parts
+        if not ids:
+            q = (self.quality_var.get() or "").strip()
+            limit = 10 ** 6 if (q == "最佳" or not q.isdigit()) else int(q)
+            vids = []
+            for f in formats:
+                if (f.get("vcodec") or "none") == "none":
+                    continue
+                try:
+                    h = int(f.get("height") or 0)
+                except (TypeError, ValueError):
+                    h = 0
+                if 0 < h <= limit:
+                    vids.append(f)
+            if vids:
+                best_v = max(vids, key=lambda f: (int(f.get("height") or 0),
+                                                  f.get("tbr") or 0))
+                if best_v.get("format_id"):
+                    ids.append(str(best_v.get("format_id")))
+                if (best_v.get("acodec") or "none") == "none":
+                    auds = [f for f in formats
+                            if (f.get("vcodec") or "none") == "none"
+                            and (f.get("acodec") or "none") != "none"]
+                    if auds:
+                        mp4a = [f for f in auds if str(f.get("acodec")).startswith("mp4a")]
+                        best_a = max(mp4a or auds,
+                                     key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0))
+                        if best_a.get("format_id"):
+                            ids.append(str(best_a.get("format_id")))
+        return [i for i in ids if i]
+
+    def _new_tracker(self, job):
+        info = (self.current_info or {}).get("info") or {}
+        tr = ProgressTracker(info)
+        ids = self._tracker_formats(job)
+        if ids:
+            tr.set_formats("+".join(ids))
+        return tr
+
+    def _iter_new_files(self, job, include_modified=False):
+        """遍历本次任务开始后新增（或 include_modified 时含被本次更新）的文件。"""
+        since = job.started - 2
+        try:
+            entries = list(Path(job.outdir).iterdir())
+        except OSError:
+            return
+        for p in entries:
+            try:
+                if not p.is_file():
+                    continue
+                # 已存在的文件只在该操作确实更新了它（如续传写入）时才处理；
+                # 新增文件即使 mtime 被 --remote-time 改回旧时间，也算本次产物。
+                if p.name in job.before_files:
+                    if not include_modified or p.stat().st_mtime < since:
+                        continue
+            except OSError:
+                continue
+            yield p
+
+    @staticmethod
+    def _is_temp_artifact(name):
+        low = name.lower()
+        if low.endswith((".part", ".ytdl", ".aria2", ".tmp", ".temp")):
+            return True
+        if ".part-" in low or low.endswith(".__embed.mp4"):
+            return True
+        return bool(re.search(r"\.f\d+\.[a-z0-9]+$", name, re.I))
+
+    def _cleanup_partial_files(self, job, include_modified=True):
+        """清理本任务产生的未完成文件（.part/.aria2/.ytdl/分离流中间文件）。
+
+        不删除已经合并完成的成品；取消时只删本次新建的临时文件，保留任务开始前
+        就存在的文件。
+        """
+        for p in self._iter_new_files(job, include_modified=include_modified):
+            if self._is_temp_artifact(p.name):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        if include_modified:
+            # yt-dlp 在 --continue 下会给 aria2c 传 --remove-control-file=false：
+            # 上次异常退出/被强杀留下的损坏 .aria2 控制文件会让 aria2c 每次都
+            # 以 "Unsupported ctrl file version" 退出码 1。这里连同本次目标
+            # 对应的旧控制文件/临时文件一并清掉，避免切到内置下载器后再次踩雷。
+            for dest in list(getattr(job, "destinations", []) or []):
+                try:
+                    parent, name = Path(dest).parent, Path(dest).name
+                    for f in parent.iterdir():
+                        low = f.name.lower()
+                        if not low.startswith((name + ".").lower()):
+                            continue
+                        if f.is_file() and (low.endswith((".part", ".aria2", ".ytdl"))
+                                            or ".part-" in low):
+                            try:
+                                f.unlink()
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+
+    def _cleanup_cancelled_job(self, job):
+        self._cleanup_partial_files(job, include_modified=False)
+
+    def _download_worker(self, job):
+        url, outdir, iid = job.url, job.outdir, job.iid
+        try:
+            job.before_files = ({p.name for p in Path(outdir).iterdir()}
+                                if Path(outdir).is_dir() else set())
+        except OSError:
+            job.before_files = set()
+        job.started = time.time()
         # 用解析时保存的 info JSON 下载，不再重新解析格式列表：
         # YouTube 同一视频两次解析偶尔会从 4K 列表退化成只有 1080P/360P，
         # 重新解析按排序可能悄悄下成低分辨率；用解析结果则所见即所得。
@@ -1336,113 +1758,198 @@ class App(tk.Tk):
             except Exception:
                 info_path = None
         used_info = bool(info_path)
+        state = {"errors": "", "existing": None, "use_native": False}
+        tracker = [self._new_tracker(job)]
+
+        def is_aria_error(errs):
+            low = (errs or "").lower()
+            return ("aria2c exited with code" in low or "errorcode=" in low
+                    or ("aria2" in low and "exit" in low))
+
+        def make_args(**kw):
+            force_unique = kw.pop("force_unique", False)
+            kw.setdefault("fmt", job.fmt)
+            if state["use_native"]:
+                kw["native"] = True
+            if force_unique:
+                kw["unique"] = True
+            else:
+                kw.setdefault("out_tpl", job.output_template())
+            return self._build_download_args(url, outdir, with_subs=False, **kw)
+
+        def stage(reset=False, clear_tmp=False, **kw):
+            """运行一个下载阶段；暂停后继续时用同一参数断点续传。"""
+            if reset:
+                tracker[0] = self._new_tracker(job)
+                job.progress_pct = 0.0
+                self.post(lambda: self._set_progress(iid, 0.0))
+            if clear_tmp:
+                self._cleanup_partial_files(job)
+            while True:
+                if job.cancel_event.is_set():
+                    return "cancelled"
+                if job.pause_event.is_set():
+                    if self._wait_for_resume(job):
+                        return "cancelled"
+                st, errs, existing = self._run_download(make_args(**kw), job, tracker[0])
+                state["errors"] = errs or ""
+                state["existing"] = existing
+                if st == "cancelled":
+                    return "cancelled"
+                if st == "paused":
+                    self.post(lambda: self._on_job_paused(job))
+                    while job.pause_event.is_set() and not job.cancel_event.is_set():
+                        time.sleep(0.1)
+                    if job.cancel_event.is_set():
+                        return "cancelled"
+                    self.post(lambda: self._on_job_resumed(job))
+                    continue
+                if st == "failed" and is_aria_error(state["errors"]):
+                    state["use_native"] = True
+                return st
+
         try:
-            args = self._build_download_args(url, outdir, with_subs=False, info_json=info_path)
-            ok, errors = self._run_download(args, iid)
-            if info_path and not ok:
-                # aria2c 偶尔把个别分片报成 Download aborted 后整条退出码 1，
-                # 但 .part 文件其实已保留；先用同一份解析结果断点续传重试一次，
-                # 不要马上重新解析（重新解析可能拿到残缺的 1080P 格式列表）。
+            # 阶段一：只下音视频主体。字幕单独走 _attach_subs ——
+            # 之前把字幕和主体放在一条命令里，YouTube 给字幕回 429 会让整个下载
+            # 判成失败（视频其实已经下好了），这是必须拆开的原因。
+            st = "cancelled" if job.cancel_event.is_set() else stage(
+                **({"info_json": info_path} if info_path else {}))
+
+            if st == "failed" and info_path and not job.cancel_event.is_set():
+                if state["use_native"]:
+                    # aria2c 失败（多连接被代理/服务器掐断、残留控制文件等）：
+                    # 不再和 aria2c 纠缠，清理本次临时文件后直接用内置下载器重下。
+                    self.post(lambda: self.show_banner(
+                        "aria2c 下载中断，正在改用内置下载器重新下载…", "info"))
+                    st = stage(info_json=info_path, reset=True, clear_tmp=True,
+                               native=True, restart=True)
+                else:
+                    # 其他错误（如直链临时 403/超时）：先用同一解析结果断点续传重试一次，
+                    # 不要马上重新解析（重新解析可能拿到残缺的 1080P 格式列表）。
+                    self.post(lambda: self.show_banner(
+                        "下载连接中断，正在用同一解析结果断点续传重试…", "info"))
+                    st = stage(info_json=info_path)
+                    if st == "failed" and state["use_native"] and not job.cancel_event.is_set():
+                        self.post(lambda: self.show_banner(
+                            "aria2c 仍然失败，正在改用内置下载器重新下载…", "info"))
+                        st = stage(info_json=info_path, reset=True, clear_tmp=True,
+                                   native=True, restart=True)
+
+            # 同一解析结果重试后仍失败（比如直链过期）：重新解析一次再下
+            if st == "failed" and used_info and not job.cancel_event.is_set():
+                self.post(lambda: self.show_banner("解析缓存已失效，正在重新解析后重试…", "info"))
+                st = stage(reset=True, clear_tmp=True)
+
+            # 机器人校验/限流：换 player_client 重试一次（仅 YouTube 有这个概念）
+            if st == "failed" and not job.cancel_event.is_set() and site(url) == "youtube" and any(
+                    k in state["errors"] for k in
+                    ("Sign in to confirm", "not a bot", "HTTP Error 429")):
+                self.post(lambda: self.show_banner("第一次被 YouTube 拦了，正在换线路重试…", "info"))
+                # 保持能拿到 1440P/4K 的客户端顺序（visionos 在前），不要换成
+                # 只给 1080P 的 web_embedded，否则会静默降级
+                st = stage(client="tv_downgraded,visionos,web_embedded,web_safari,web",
+                           reset=True, clear_tmp=True)
+
+            # 注意：这里不再有「格式列表残缺就换保底格式下低分辨率」的分支。
+            # 静默降级会让用户以为下到了 1440P/4K，实际却是 360P；失败就明确报错。
+
+            # cookies 反而让视频被判不可用时，去掉 cookies 重试一次
+            if st == "failed" and not job.cancel_event.is_set() and self._cookies_active(url) and \
+                    "unavailable" in state["errors"].lower():
                 self.post(lambda: self.show_banner(
-                    "下载连接中断，正在用同一解析结果断点续传重试…", "info"))
-                ok, errors = self._run_download(
-                    self._build_download_args(url, outdir, with_subs=False, info_json=info_path), iid)
-            if info_path and not ok:
-                # 某些代理会反复掐断 aria2c 的多连接/TLS；改用 yt-dlp 内置单连接
-                # 下载器，按同一份解析结果从头下载，仍不重新解析格式列表。
-                self.post(lambda: self._set_progress(iid, 0))
+                    "带 cookies 下载被拒，正在不带 cookies 重试…", "info"))
+                self._no_cookies_for_this = True
+                st = stage(reset=True, clear_tmp=True)
+
+            # aria2c 报 16：目标文件名被占用/无法创建（常见于同名 mp4 正被播放器打开）。
+            # 先换带视频 ID 的唯一文件名；仍不行就退回内置下载器。
+            if st == "failed" and not job.cancel_event.is_set() and (
+                    "exited with code 16" in state["errors"] or "errorCode=16" in state["errors"]):
                 self.post(lambda: self.show_banner(
-                    "aria2c 连接被代理中断，改用内置下载器重新下载…", "info"))
-                ok, errors = self._run_download(
-                    self._build_download_args(url, outdir, with_subs=False,
-                                              info_json=info_path, native=True, restart=True), iid)
+                    "目标文件名被占用或无法写入，正在换一个唯一文件名重试…", "info"))
+                st = stage(force_unique=True, reset=True, clear_tmp=True)
+                if st == "failed" and ("exited with code 16" in state["errors"] or
+                                       "errorCode=16" in state["errors"]):
+                    self.post(lambda: self.show_banner(
+                        "换名后仍被占用，改用内置下载器再试一次…", "info"))
+                    st = stage(force_unique=True, native=True, reset=True, clear_tmp=True)
+
+            # 同名成品已存在：清晰度满足则直接完成；不满足（例如旧文件是
+            # 1080P，这次选了 2160P）则换成带分辨率标记的新文件名重新下载。
+            while (st == "ok" and state["existing"] and not job.cancel_event.is_set()
+                   and Path(state["existing"]).is_file()):
+                ok_existing, dims = self._existing_file_ok(Path(state["existing"]), job)
+                if ok_existing:
+                    job.used_existing = True
+                    break
+                if job.tpl_index >= 4:
+                    break
+                job.tpl_index += 1
+                self.post(lambda d=dims: self.show_banner(
+                    f"同名文件只有 {d[1] if d else '未知'}P，低于所选的 "
+                    f"{job.expected_height or '更高'}P，正在另存为新文件重新下载…", "info"))
+                st = stage(reset=True, **({"info_json": info_path} if info_path else {}))
+
+            if st == "cancelled":
+                self._cleanup_cancelled_job(job)
+                self.post(lambda: self._download_cancelled(job))
+                return
+            if st != "ok":
+                errs = state["errors"]
+                self.post(lambda: self._download_done(iid, False, errs))
+                return
+
+            existing = state["existing"]
+            video = Path(existing) if existing and Path(existing).is_file() else None
+            if video is None:
+                video = self._find_output_video(
+                    outdir, job.before_files, job.started - 2,
+                    audio_only=job.audio_only)
+            if video is None:
+                self.post(lambda: self._download_done(
+                    iid, False,
+                    (state["errors"] + "\n" if state["errors"] else "") +
+                    "下载进程结束了，但没有生成成品文件。\n"
+                    "常见原因：同名文件已存在且不满足所选清晰度、ffmpeg 合并失败，"
+                    "或下载中途被中断。\n"
+                    f"日志：{LOG_FILE}"))
+                return
+
+            # 下载完成后用 ffprobe 校验实际分辨率：防止“请求 1440P，实际拿到 360P”
+            # 却因进程退出码为 0 被当成完成。
+            expected = job.expected_height
+            if not job.audio_only:
+                dims = self._probe_video_height(video)
+                if dims and expected and dims[1] < expected:
+                    self.post(lambda v=str(video), d=dims, e=expected: self._download_done(
+                        iid, False,
+                        f"实际下载到的视频只有 {d[0]}×{d[1]}（{d[1]}P），低于所选清晰度（至少 {e}P）。\n"
+                        "已阻止将其标记为完成，不会悄悄用低分辨率顶替。\n"
+                        "常见原因：YouTube 被限流、只返回了残缺格式列表，或该视频本身没有更高清晰度。\n"
+                        "请稍后重试，或把清晰度调低一档。\n"
+                        f"低分辨率文件保留在：{v}\n"
+                        f"日志：{LOG_FILE}", plain=True))
+                    return
+            self.rows[iid]["file"] = str(video)
+
+            # 阶段二：字幕（尽力而为，失败不影响已完成的主体）
+            if self.subs_var.get() and not job.audio_only and not job.cancel_event.is_set():
+                self._attach_subs(url, outdir, iid, video)
+            if job.cancel_event.is_set():
+                # 主体已经下好；取消发生在取字幕阶段，保留成品，只结束任务状态
+                self.post(lambda: self._download_cancelled(job))
+                return
+
+            note = ("文件已存在且清晰度符合所选设置，无需重复下载，已直接标记为完成。"
+                    if job.used_existing else None)
+            errs_final = state["errors"]
+            self.post(lambda: self._download_done(iid, True, errs_final, note=note))
         finally:
             if info_path:
                 try:
                     os.unlink(info_path)
                 except OSError:
                     pass
-
-        # 同一解析结果重试后仍失败（比如直链过期）：重新解析一次再下
-        if used_info and not ok:
-            self.post(lambda: self._set_progress(iid, 0))
-            self.post(lambda: self.show_banner("解析缓存已失效，正在重新解析后重试…", "info"))
-            ok, errors = self._run_download(
-                self._build_download_args(url, outdir, with_subs=False), iid)
-
-        # 机器人校验/限流：换 player_client 重试一次（仅 YouTube 有这个概念）
-        if not ok and site(url) == "youtube" and any(k in errors for k in
-                          ("Sign in to confirm", "not a bot", "HTTP Error 429")):
-            self.post(lambda: self._set_progress(iid, 0))
-            self.post(lambda: self.show_banner("第一次被 YouTube 拦了，正在换线路重试…", "info"))
-            # 保持能拿到 1440P/4K 的客户端顺序（visionos 在前），不要换成
-            # 只给 1080P 的 web_embedded，否则会静默降级
-            ok, errors = self._run_download(
-                self._build_download_args(
-                    url, outdir,
-                    client="tv_downgraded,visionos,web_embedded,web_safari,web",
-                    with_subs=False), iid)
-
-        # 注意：这里不再有「格式列表残缺就换保底格式下低分辨率」的分支。
-        # 静默降级会让用户以为下到了 1440P/4K，实际却是 360P；失败就明确报错。
-
-        # cookies 反而让视频被判不可用时，去掉 cookies 重试一次
-        if not ok and self._cookies_active(url) and "unavailable" in errors.lower():
-            self.post(lambda: self.show_banner(
-                "带 cookies 下载被拒，正在不带 cookies 重试…", "info"))
-            self._no_cookies_for_this = True
-            ok, errors = self._run_download(
-                self._build_download_args(url, outdir, with_subs=False), iid)
-
-        # aria2c 报 16：目标文件名被占用/无法创建（常见于同名 mp4 正被播放器打开）。
-        # 先换带视频 ID 的唯一文件名；仍不行就退回内置下载器。
-        if not ok and ("exited with code 16" in errors or "errorCode=16" in errors):
-            self.post(lambda: self.show_banner(
-                "目标文件名被占用或无法写入，正在换一个唯一文件名重试…", "info"))
-            ok, errors = self._run_download(
-                self._build_download_args(url, outdir, with_subs=False, unique=True), iid)
-            if not ok and ("exited with code 16" in errors or "errorCode=16" in errors):
-                self.post(lambda: self.show_banner(
-                    "换名后仍被占用，改用内置下载器再试一次…", "info"))
-                ok, errors = self._run_download(
-                    self._build_download_args(url, outdir, with_subs=False,
-                                              unique=True, native=True), iid)
-
-        if not ok:
-            self.post(lambda: self._download_done(iid, False, errors))
-            return
-
-        video = self._find_output_video(outdir, before_files, started - 2)
-        if video is None:
-            # 进程 0 退出却没有成品：典型是 ffmpeg 丢失，音视频只下了一半
-            self.post(lambda: self._download_done(
-                iid, False,
-                (errors + "\n" if errors else "") +
-                "下载进程结束了，但没有生成成品视频文件。\n"
-                "常见原因：ffmpeg 缺失或中途被杀，音视频没能合并。\n"
-                f"日志：{LOG_FILE}"))
-            return
-        # 下载完成后用 ffprobe 校验实际分辨率：防止“请求 1440P，实际拿到 360P”
-        # 却因进程退出码为 0 被当成完成。
-        dims = self._probe_video_height(video)
-        expected = self._expected_min_height()
-        if dims and expected and dims[1] < expected:
-            self.post(lambda v=str(video), d=dims, e=expected: self._download_done(
-                iid, False,
-                f"实际下载到的视频只有 {d[0]}×{d[1]}（{d[1]}P），低于所选清晰度（至少 {e}P）。\n"
-                "已阻止将其标记为完成，不会悄悄用低分辨率顶替。\n"
-                "常见原因：YouTube 被限流、只返回了残缺格式列表，或该视频本身没有更高清晰度。\n"
-                "请稍后重试，或把清晰度调低一档。\n"
-                f"低分辨率文件保留在：{v}\n"
-                f"日志：{LOG_FILE}", plain=True))
-            return
-        self.rows[iid]["file"] = str(video)
-
-        # 阶段二：字幕（尽力而为，失败不影响已完成的主体）
-        if self.subs_var.get():
-            self._attach_subs(url, outdir, iid, video)
-
-        self.post(lambda: self._download_done(iid, True, errors))
 
     def _size_estimate(self):
         """估算本次要下载的音视频总大小（字节）；未知返回 None。"""
@@ -1476,7 +1983,8 @@ class App(tk.Tk):
         return total or None
 
     def _build_download_args(self, url, outdir, client=None, with_subs=True, fmt=None,
-                             unique=False, native=False, info_json=None, restart=False):
+                             unique=False, native=False, info_json=None, restart=False,
+                             out_tpl=None):
         args = self._base_args(url, client=client)
         args += [
             # —— 抗中断：v2rayN 这类代理容易中途断流，这几项是主要防线 ——
@@ -1485,11 +1993,10 @@ class App(tk.Tk):
             "--file-access-retries", "5",
             "--retry-sleep", "exp=2:30",    # 指数退避：2 秒起，封顶 30 秒
             "--socket-timeout", "30",
-            "--continue",                   # 断点续传（默认开启，显式声明）
         ]
-        if restart:
-            # 内置下载器回退时 .part 可能是 aria2c 预分配的空壳，必须从头下
-            args += ["--no-continue"]
+        # 内置下载器回退时，旧的 .part 可能是 aria2c 多线程写的稀疏文件，
+        # 无法安全续传，必须从头下（外层会先清掉本次产生的临时文件）。
+        args += ["--no-continue"] if restart else ["--continue"]
         # —— 下载器选择 ——
         # YouTube 对单条 HTTP 连接有强限速。内置下载器只能单连接，
         # 实测 0.5 MiB/s；换成 aria2c 多连接后 3.0 MiB/s（约 6 倍）。
@@ -1521,9 +2028,9 @@ class App(tk.Tk):
         args += [
             "--merge-output-format", "mp4",
             "--newline", "--progress",
-            "-o", os.path.join(outdir,
-                               "%(title).120B [%(id)s].%(ext)s" if unique
-                               else "%(title).150B.%(ext)s"),
+            "-o", os.path.join(outdir, out_tpl or (
+                "%(title).120B [%(id)s].%(ext)s" if unique
+                else "%(title).150B.%(ext)s")),
         ]
         if with_subs and self.subs_var.get():
             if site(url) == "bilibili":
@@ -1542,23 +2049,25 @@ class App(tk.Tk):
             args += [url]
         return args
 
-    def _find_output_video(self, outdir, before_names, since=0):
-        """找出本次下载产出的成品视频文件（排除 .f137.mp4 这类中间格式文件）。"""
+    def _find_output_video(self, outdir, before_names, since=0, audio_only=False):
+        """找出本次下载产出的成品文件（排除 .part/.ytdl/.f137.mp4 等中间文件）。"""
         try:
-            inter = re.compile(r"\.f\d+\.[a-z0-9]+$", re.I)
+            exts = ((".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac", ".webm", ".mp4")
+                    if audio_only else (".mp4", ".mkv", ".webm"))
             cands = []
             for p in Path(outdir).iterdir():
                 try:
                     if not p.is_file():
                         continue
-                    if p.suffix.lower() not in (".mp4", ".mkv", ".webm"):
+                    if p.suffix.lower() not in exts:
                         continue
-                    if inter.search(p.name) or p.name.endswith(".part"):
+                    if self._is_temp_artifact(p.name):
                         continue
                     st = p.stat()
                     if st.st_size <= 0:
                         continue
-                    # 本次新增，或同名覆盖后 mtime 变新
+                    # 新增文件不看 mtime（--remote-time 会把它改回服务器时间）；
+                    # 同名文件被本次覆盖时要求 mtime 变新。
                     if p.name not in before_names or st.st_mtime >= since:
                         cands.append(p)
                 except OSError:
@@ -1569,13 +2078,21 @@ class App(tk.Tk):
             pass
         return None
 
-    def _expected_min_height(self):
+    def _expected_min_height(self, selected_format=None):
         """本次下载至少要达到的高度。
 
+        - 双击单下某一格式：以该格式自己的高度为准（纯音频不校验分辨率）；
         - YouTube 数字档位：严格按所选值校验（下载前已拦住解析结果本身不足的情况）；
         - 其他站点（如 B 站）：按所选值与解析到的最好值取较小者，保持原有“最高可用”行为；
         - 「最佳」：按解析到的最好值校验，防止下载阶段重新解析退化成低分辨率。
         """
+        if selected_format:
+            if (selected_format.get("vcodec") or "none") == "none":
+                return 0
+            try:
+                return int(selected_format.get("height") or 0)
+            except (TypeError, ValueError):
+                return 0
         q = (getattr(self, "quality_var", None).get() if hasattr(self, "quality_var") else "") or ""
         cur = self.current_info or {}
         avail = self._max_video_height(cur.get("info") or {})
@@ -1592,8 +2109,11 @@ class App(tk.Tk):
         exe_names = (lambda base: [base + ".exe", base]) if IS_WIN else (lambda base: [base])
         probe = None
         if ffdir:
+            base = Path(ffdir)
+            if base.is_file():
+                base = base.parent
             for n in exe_names("ffprobe"):
-                p = Path(ffdir) / n
+                p = base / n
                 if p.is_file():
                     probe = str(p)
                     break
@@ -1616,8 +2136,11 @@ class App(tk.Tk):
         # ffprobe 不在时退回 ffmpeg -i 的文本输出里解析分辨率
         ff = None
         if ffdir:
+            base = Path(ffdir)
+            if base.is_file():
+                base = base.parent
             for n in exe_names("ffmpeg"):
-                p = Path(ffdir) / n
+                p = base / n
                 if p.is_file():
                     ff = str(p)
                     break
@@ -1695,7 +2218,10 @@ class App(tk.Tk):
             if not video.is_file():
                 return
             ffdir = find_ffmpeg(self.cfg) or self.ffmpeg_dir
-            ff = str(Path(ffdir) / ffmpeg_names()[0]) if ffdir else "ffmpeg"
+            if ffdir and Path(ffdir).is_file():
+                ffdir = str(Path(ffdir).parent)
+            ff = str(Path(ffdir) / ffmpeg_names()[0]) if ffdir else (
+                "ffmpeg.exe" if IS_WIN else "ffmpeg")
             tmp = video.with_name(video.stem + ".__embed.mp4")
             cmd = [ff, "-y", "-i", str(video), "-i", str(srt),
                    "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text",
@@ -1714,13 +2240,73 @@ class App(tk.Tk):
                 except OSError:
                     pass
 
-    def _run_download(self, args, iid):
+    def _signal_job_proc(self, job, force=False, p=None):
+        """终止下载子进程（POSIX 连同整个进程组，Windows 连同进程树）。"""
+        if p is None:
+            with job.proc_lock:
+                p = job.proc
+        if p is None:
+            return
+        if IS_WIN:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Windows 的 taskkill 不加 /F 只会给 GUI 窗口发关闭消息，控制台子进程
+            # 可能根本不退出；暂停/取消都直接强制结束整棵进程树，.part 会保留。
+            cmd = ["taskkill", "/F", "/T", "/PID", str(p.pid)]
+            try:
+                subprocess.run(cmd, capture_output=True, creationflags=flags, timeout=15)
+            except Exception:
+                pass
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+            return
+        if p.poll() is not None:
+            return
+        try:
+            # macOS/Linux：连 ffmpeg/aria2c 等子进程一起停，否则会留下孤儿进程
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL if force else signal.SIGTERM)
+        except Exception:
+            try:
+                p.kill() if force else p.terminate()
+            except Exception:
+                pass
+
+    def _signal_job_proc_async(self, job, force=False):
+        """从 UI 线程发终止信号；优雅终止 3 秒内没退出就升级为强杀。"""
+        with job.proc_lock:
+            p = job.proc
+        self._signal_job_proc(job, force=force, p=p)
+        if force or p is None:
+            return
+
+        def escalate():
+            for _ in range(30):
+                if p.poll() is not None:
+                    return
+                time.sleep(0.1)
+            if job.pause_event.is_set() and not job.cancel_event.is_set():
+                self._signal_job_proc(job, force=True, p=p)
+
+        threading.Thread(target=escalate, daemon=True).start()
+
+    def _run_download(self, args, job, tracker=None):
+        """运行一次 yt-dlp 下载进程。
+
+        返回 (status, errors, existing_path)；status 为 ok / failed / paused / cancelled。
+        """
         try:
             p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, encoding="utf-8", errors="replace",
                                  bufsize=1, env=subprocess_env(), **popen_kwargs())
         except Exception as e:
-            return False, str(e)
+            return "failed", str(e), None
+        with job.proc_lock:
+            job.proc = p
+            stop_now = job.cancel_event.is_set() or job.pause_event.is_set()
+        if stop_now:
+            self._signal_job_proc(job, force=job.cancel_event.is_set(), p=p)
 
         # 完整输出留档：界面只显示摘要，排障要看原文
         # Windows: %APPDATA%\VideoDownloader\last-download.log
@@ -1739,67 +2325,119 @@ class App(tk.Tk):
         except OSError:
             log = None
 
-        self._proc = p
         errors = []
-        for line in p.stdout:
-            line = line.rstrip()
-            if not line:
-                continue
+        existing = None
+        rc = -1
+        try:
+            assert p.stdout is not None
+            for line in p.stdout:
+                line = line.rstrip()
+                if not line:
+                    continue
+                if log:
+                    try:
+                        log.write(line + "\n")
+                    except OSError:
+                        pass
+                # "Destination:" 行表示开始下载下一个文件（视频+音频分离流等）
+                if line.startswith("[download] Destination:"):
+                    dest = line.split("Destination:", 1)[1].strip()
+                    if dest and dest not in job.destinations:
+                        job.destinations.append(dest)
+                    if tracker is not None:
+                        tracker.on_destination()
+                    continue
+                m_already = re.match(r"^\[download\]\s+(.+?)\s+has already been downloaded(?:\s|$)",
+                                     line)
+                if m_already:
+                    existing = m_already.group(1).strip().strip('"')
+                    continue
+                mp = re.search(r"\[download\]\s+([\d.]+)%", line)
+                if mp:
+                    pct = float(mp.group(1))
+                    mf = re.search(r"\(frag\s+(\d+)/(\d+)\)", line)
+                    fd = int(mf.group(1)) if mf else None
+                    ft = int(mf.group(2)) if mf else None
+                    ms = re.search(r"\bat\s+([\d.]+\s*[KMGi]*B/s)", line)
+                    me = re.search(r"\bETA\s+([\d:]+)", line)
+                    speed = ms.group(1).replace(" ", "") if ms else ""
+                    eta = me.group(1) if me else ""
+                    total = tracker.update(pct, fd, ft) if tracker is not None else pct
+                    self.post(lambda v=total, sp=speed, e=eta: self._set_progress(job.iid, v, sp, e))
+                    continue
+                # aria2c 的进度输出：
+                # [#2d4a41 55MiB/121MiB(46%) CN:8 DL:7.5MiB ETA:8s]
+                if line.startswith("[#"):
+                    ma = re.search(
+                        r"\((\d+)%\)\s*CN:\d+\s*DL:([\d.]+[KMGT]?i?B)(?:\s+ETA:([0-9hms:]+))?",
+                        line)
+                    if ma:
+                        pct = float(ma.group(1))
+                        sp = ma.group(2) + "/s"
+                        eta = ma.group(3) or ""
+                        total = tracker.update(pct) if tracker is not None else pct
+                        self.post(lambda v=total, spv=sp, e=eta: self._set_progress(
+                            job.iid, v, spv, e))
+                        continue
+                if "ERROR" in line or "Exception:" in line or "errorCode=" in line:
+                    errors.append(line)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._signal_job_proc(job, force=True, p=p)
+                try:
+                    p.wait(timeout=10)
+                except Exception:
+                    pass
+            rc = p.returncode if p.returncode is not None else -1
+        finally:
+            with job.proc_lock:
+                if job.proc is p:
+                    job.proc = None
             if log:
                 try:
-                    log.write(line + "\n")
+                    log.write(f"EXIT {rc}\n")
+                    log.flush()
+                    log.close()
                 except OSError:
                     pass
-            mp = re.search(r"\[download\]\s+([\d.]+)%", line)
-            if mp:
-                pct = float(mp.group(1))
-                ms = re.search(r"\bat\s+([\d.]+\s*[KMGi]*B/s)", line)
-                me = re.search(r"\bETA\s+([\d:]+)", line)
-                speed = ms.group(1).replace(" ", "") if ms else ""
-                eta = me.group(1) if me else ""
-                self.post(lambda v=pct, sp=speed, e=eta: self._set_progress(iid, v, sp, e))
-            else:
-                # aria2c 的输出格式不同：
-                # [#2d4a41 55MiB/121MiB(46%) CN:16 DL:7.5MiB ETA:8s]
-                ma = re.search(r"\((\d+)%\)\s*CN:\d+\s*DL:([\d.]+[KMG]?i?B)(?:\s*ETA:([\d:]+))?", line)
-                if ma:
-                    pct = float(ma.group(1))
-                    sp = ma.group(2) + "/s"      # "7.5MiB" -> "7.5MiB/s"，_set_progress 会再压缩
-                    eta = ma.group(3) or ""
-                    self.post(lambda v=pct, sp=sp, e=eta: self._set_progress(iid, v, sp, e))
-                elif "ERROR" in line or "Exception:" in line or "errorCode=" in line:
-                    errors.append(line)
-        p.wait()
-        if log:
-            try:
-                log.write(f"EXIT {p.returncode}\n")
-                log.flush()
-                log.close()
-            except OSError:
-                pass
-        return p.returncode == 0, "\n".join(errors)
+
+        err_text = "\n".join(errors)
+        if job.cancel_event.is_set():
+            self._signal_job_proc(job, force=True, p=p)
+            return "cancelled", err_text, existing
+        if job.pause_event.is_set():
+            # 暂停时子进程可能还没被信号杀掉（刚 Popen/刚结束），补一次信号兜底
+            self._signal_job_proc(job, force=False, p=p)
+            return "paused", err_text, existing
+        if rc == 0:
+            return "ok", err_text, existing
+        return "failed", err_text, existing
 
     def _set_progress(self, iid, pct, speed="", eta=""):
         try:
+            pct = max(0.0, min(100.0, float(pct)))
             self.pbar["value"] = pct
             vals = list(self.queue.item(iid, "values"))
             vals[1] = f"{pct:.1f}%"
             if speed:
                 # 状态列宽度有限，压缩成 "1.2M/s 剩05:32"
                 sp = speed.replace("iB/s", "/s").replace("B/s", "/s")
-                # aria2c 的 ETA 是纯秒数（如 44），补个 s 免得误读成分钟
-                if eta and ":" not in eta:
+                # aria2c 的 ETA 可能是纯秒数（如 44）或带单位（21m/1m23s）
+                if eta and eta.isdigit():
                     eta = eta + "s"
                 vals[2] = f"{sp}" + (f" 剩{eta}" if eta else "")
             else:
                 vals[2] = "下载中"
             self.queue.item(iid, values=vals, tags=("run",))
-        except tk.TclError:
+        except (tk.TclError, ValueError):
             pass
 
-    def _download_done(self, iid, ok, err, plain=False):
+    def _download_done(self, iid, ok, err, plain=False, note=None):
         self.downloading = False
+        self._job = None
         self.btn_download.configure(state="normal")
+        self.btn_pause.configure(state="disabled", text="暂停")
         self.btn_cancel.configure(state="disabled")
         if ok:
             # 只认成品视频：绝不把分离的 .m4a 音轨当成下载结果
@@ -1809,9 +2447,11 @@ class App(tk.Tk):
                 best, best_t = "", 0
                 try:
                     for f in Path(d.get("path", "")).iterdir():
-                        if f.suffix.lower() not in (".mp4", ".mkv", ".webm"):
+                        if f.suffix.lower() not in (
+                                ".mp4", ".mkv", ".webm", ".m4a", ".mp3",
+                                ".opus", ".ogg", ".flac", ".wav", ".aac"):
                             continue
-                        if re.search(r"\.f\d+\.[a-z0-9]+$", f.name, re.I):
+                        if self._is_temp_artifact(f.name):
                             continue
                         t = f.stat().st_mtime
                         if t > best_t:
@@ -1832,6 +2472,8 @@ class App(tk.Tk):
             self.pbar["value"] = 100
             self.status_var.set("下载完成")
             self.clear_banner()
+            if note:
+                self.show_banner(note, "info")
             f = (self.rows.get(iid) or {}).get("file")
             if f:
                 self._last_file = f
@@ -1844,22 +2486,73 @@ class App(tk.Tk):
             self.status_var.set("下载失败")
             self.show_banner(msg, "err")
 
-    def cancel(self):
-        p = getattr(self, "_proc", None)
-        if p and p.poll() is None:
-            try:
-                if IS_WIN:
-                    p.terminate()
-                else:
-                    # macOS/Linux：连 ffmpeg 等子进程一起停，否则会留下孤儿进程
-                    import signal
-                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-            except Exception:
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
-            self.status_var.set("已停止")
+    def _on_job_paused(self, job):
+        if self._job is not job or not self.downloading:
+            return
+        self.btn_pause.configure(state="normal", text="继续")
+        self.status_var.set("已暂停（点「继续」断点续传，或点「取消」放弃）")
+        try:
+            vals = list(self.queue.item(job.iid, "values"))
+            vals[2] = "已暂停"
+            self.queue.item(job.iid, values=vals, tags=("paused",))
+        except tk.TclError:
+            pass
+
+    def _on_job_resumed(self, job):
+        if self._job is not job or not self.downloading:
+            return
+        self.btn_pause.configure(state="normal", text="暂停")
+        self.status_var.set("继续下载…")
+        try:
+            vals = list(self.queue.item(job.iid, "values"))
+            vals[2] = "下载中"
+            self.queue.item(job.iid, values=vals, tags=("run",))
+        except tk.TclError:
+            pass
+
+    def _download_cancelled(self, job):
+        if self._job is not None and self._job is not job:
+            return
+        self._job = None
+        self.downloading = False
+        self.btn_download.configure(state="normal")
+        self.btn_pause.configure(state="disabled", text="暂停")
+        self.btn_cancel.configure(state="disabled")
+        try:
+            vals = list(self.queue.item(job.iid, "values"))
+            vals[2] = "已取消"
+            self.queue.item(job.iid, values=vals, tags=("cancel",))
+        except tk.TclError:
+            pass
+        self.pbar["value"] = 0
+        self.status_var.set("已取消下载")
+        self.show_banner("已取消下载，未完成的临时文件已清理。", "info")
+
+    def toggle_pause(self):
+        job = self._job
+        if not self.downloading or job is None or job.cancel_event.is_set():
+            return
+        if not job.pause_event.is_set():
+            job.pause_event.set()
+            self.btn_pause.configure(text="继续")
+            self.status_var.set("正在暂停…")
+            self._signal_job_proc_async(job, force=False)
+            self.post(lambda: self._on_job_paused(job))
+        else:
+            job.pause_event.clear()
+            self.btn_pause.configure(text="暂停")
+            self._on_job_resumed(job)
+
+    def cancel_download(self):
+        job = self._job
+        if not self.downloading or job is None:
+            return
+        job.cancel_event.set()
+        job.pause_event.clear()
+        self.btn_pause.configure(state="disabled", text="暂停")
+        self.btn_cancel.configure(state="disabled")
+        self.status_var.set("正在取消…")
+        self._signal_job_proc_async(job, force=True)
 
     def _open_last_file(self, event=None):
         if self._last_file and os.path.isfile(self._last_file):
@@ -1972,7 +2665,7 @@ class App(tk.Tk):
                   foreground=UI_MUTED, justify="left").grid(row=5, column=1, sticky="w", padx=6, pady=8)
 
         def ok():
-            self.cfg["ffmpeg_dir"] = ff.get().strip()
+            self.cfg["ffmpeg_dir"] = ffmpeg_dir_from_setting(ff.get())
             self.cfg["proxy"] = px.get().strip()
             self.cfg["use_proxy"] = up.get()
             self.cfg["use_proxy_bilibili"] = upb.get()

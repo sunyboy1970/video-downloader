@@ -1,7 +1,7 @@
-Plume 1.2.0 · macOS 安装说明（Intel x86_64）
+Plume 1.2.1 · macOS 安装说明（Intel x86_64）
 
 一、安装
-  1. 解压 plume-1.2.0-macos-x64.zip，得到 Plume.app。
+  1. 解压 plume-1.2.1-macos-x64.zip，得到 Plume.app。
   2. 把 Plume.app 拖到“应用程序”文件夹。
 
 二、首次打开
@@ -21,7 +21,7 @@ Plume 1.2.0 · macOS 安装说明（Intel x86_64）
 四、内置组件
   本版已内置：
     - ffmpeg / ffprobe：合并高清音视频、内嵌字幕
-    - aria2c 1.37.0：16 连接分片下载加速
+    - aria2c 1.37.0：多连接分片下载加速（最多 8 连接，失败自动回退内置下载器）
     - Deno v2.9.9：解析 YouTube JS challenge（1440P/4K 需要）
   如果 aria2c 内置文件意外缺失，App 也会自动查找 Homebrew 的 aria2c。
 

@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="Plume"
-APP_VERSION="1.2.0"
+APP_VERSION="1.2.1"
 DENO_VERSION="v2.9.9"
 VENV=".build-venv"
 

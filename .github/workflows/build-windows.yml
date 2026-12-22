@@ -70,6 +70,9 @@ jobs:
             --collect-all yt_dlp `
             --collect-all yt_dlp_ejs `
             --hidden-import optparse `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import PIL.ImageTk `
+            --hidden-import PIL._imagingtk `
             --add-binary "bin/aria2c.exe;bin" `
             --add-binary "bin/deno.exe;bin" `
             --add-data "bin/cacert.pem;bin" `
@@ -94,11 +97,11 @@ jobs:
       - name: Zip portable folder
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.2.0-windows.zip" -Force
+          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.2.1-windows.zip" -Force
           Get-ChildItem dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: plume-windows
-          path: dist/plume-1.2.0-windows.zip
+          path: dist/plume-1.2.1-windows.zip
