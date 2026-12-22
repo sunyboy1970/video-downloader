@@ -1,7 +1,7 @@
-Plume 1.2.2 · macOS 安装说明（Intel x86_64）
+Plume 1.2.3 · macOS 安装说明（Intel x86_64）
 
 一、安装
-  1. 解压 plume-1.2.2-macos-x64.zip，得到 Plume.app。
+  1. 解压 plume-1.2.3-macos-x64.zip，得到 Plume.app。
   2. 把 Plume.app 拖到“应用程序”文件夹。
 
 二、首次打开

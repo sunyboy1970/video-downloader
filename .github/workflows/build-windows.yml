@@ -97,11 +97,11 @@ jobs:
       - name: Zip portable folder
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.2.2-windows.zip" -Force
+          Compress-Archive -Path "dist/Plume" -DestinationPath "dist/plume-1.2.3-windows.zip" -Force
           Get-ChildItem dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: plume-windows
-          path: dist/plume-1.2.2-windows.zip
+          path: dist/plume-1.2.3-windows.zip

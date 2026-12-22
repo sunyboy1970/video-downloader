@@ -128,7 +128,7 @@ if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 APP_TITLE = f"Plume · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
@@ -1768,7 +1768,7 @@ class App(tk.Tk):
                     self.status_var.set("清晰度不足")
                     return
 
-        iid = self.queue.insert("", "end", values=(title[:60], "0%", "准备中"),
+        iid = self.queue.insert("", "end", values=(title[:60], "0%", "启动下载…"),
                                 tags=("run",))
         expected = self._expected_min_height(selected_format)
         job = DownloadJob(iid, url, outdir, fmt=fmt, selected_format=selected_format,
@@ -2286,11 +2286,13 @@ class App(tk.Tk):
         # 非 HLS/DASH 直链用 aria2c 16 连接（单连接限速下比 8 连接快约 3 倍）。
         # aria2c 找不到时退回内置下载器。
         use_hls = self._youtube_prefer_hls(url, fmt, selected_format)
-        aria = find_aria2c()
-        ca = (aria.parent / "cacert.pem") if aria else None
         if use_hls:
+            # HLS 走 yt-dlp 原生分片并发，不需要查找/启动 aria2c。
             args += ["--concurrent-fragments", "16"]
-        elif aria and aria.is_file() and not native:
+        else:
+            aria = find_aria2c()
+        ca = (aria.parent / "cacert.pem") if (not use_hls and aria) else None
+        if not use_hls and aria and aria.is_file() and not native:
             # 按 Motrix 思路：文件大小 + 文件系统决定连接数/分片/缓存/预分配
             dargs = aria2_transfer_args(self._size_estimate(), outdir,
                                         max_conns=aria_conns)
@@ -2303,7 +2305,7 @@ class App(tk.Tk):
                 dargs += f" --all-proxy=http://{self.cfg['proxy']}"
             args += ["--downloader", f"http:{aria}",
                      "--downloader-args", f"aria2c:{dargs}"]
-        else:
+        elif not use_hls:
             args += ["--http-chunk-size", "10M", "--concurrent-fragments", "1"]
         # 格式选择：分辨率优先，编码只做同分辨率内的次级偏好
         # fmt 参数用于限流兜底重试（传死格式，不走排序）
@@ -2613,6 +2615,17 @@ class App(tk.Tk):
         errors = []
         existing = None
         rc = -1
+        aria_dl = "--downloader" in args
+        hls_dl = False
+        try:
+            _i = args.index("--concurrent-fragments")
+            hls_dl = int(args[_i + 1]) > 1
+        except (ValueError, IndexError, TypeError):
+            pass
+
+        def stage(text):
+            self.post(lambda t=text: self._set_stage_status(job.iid, t))
+
         try:
             assert p.stdout is not None
             for line in p.stdout:
@@ -2624,6 +2637,25 @@ class App(tk.Tk):
                         log.write(line + "\n")
                     except OSError:
                         pass
+                # —— 首包/首个进度之前的阶段提示 ——
+                if line.startswith("[info]") and "Downloading" in line:
+                    m_fmt = re.search(r"Downloading\s+.*?format\(s\):\s*(\S+)", line)
+                    stage(f"准备 {m_fmt.group(1)}…" if m_fmt else "读取格式信息…")
+                    continue
+                if line.startswith("[hlsnative] Downloading m3u8 manifest"):
+                    stage("获取分片列表…")
+                    continue
+                if line.startswith("[hlsnative] Total fragments:"):
+                    m_frag = re.search(r"Total fragments:\s*(\d+)", line)
+                    stage(f"准备 {m_frag.group(1)} 个分片…" if m_frag else "准备分片下载…")
+                    continue
+                if "Writing temporary cookies file" in line:
+                    if aria_dl:
+                        stage("传递 cookies…")
+                    continue
+                if line.startswith("[download] Resuming download at byte"):
+                    stage("断点续传…")
+                    continue
                 # "Destination:" 行表示开始下载下一个文件（视频+音频分离流等）
                 if line.startswith("[download] Destination:"):
                     dest = line.split("Destination:", 1)[1].strip()
@@ -2631,6 +2663,12 @@ class App(tk.Tk):
                         job.destinations.append(dest)
                     if tracker is not None:
                         tracker.on_destination()
+                    if aria_dl:
+                        stage("aria2c 连接中…")
+                    elif hls_dl:
+                        stage("连接分片服务器…")
+                    else:
+                        stage("连接服务器…")
                     continue
                 m_already = re.match(r"^\[download\]\s+(.+?)\s+has already been downloaded(?:\s|$)",
                                      line)
@@ -2698,6 +2736,22 @@ class App(tk.Tk):
         if rc == 0:
             return "ok", err_text, existing
         return "failed", err_text, existing
+
+    def _set_stage_status(self, iid, text):
+        """下载等待首包/分片时在状态列显示当前阶段，避免长时间只有“准备中”。"""
+        if not getattr(self, "downloading", False):
+            return
+        job = getattr(self, "_job", None)
+        if job is not None and (job.pause_event.is_set() or job.cancel_event.is_set()):
+            return
+        try:
+            vals = list(self.queue.item(iid, "values"))
+            if not vals or vals[2] in ("完成", "失败", "已暂停", "已取消"):
+                return
+            vals[2] = text
+            self.queue.item(iid, values=vals, tags=("run",))
+        except (tk.TclError, IndexError, ValueError):
+            pass
 
     def _set_progress(self, iid, pct, speed="", eta=""):
         try:
