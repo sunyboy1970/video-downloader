@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_VERSION="1.2.3"
+APP_VERSION="1.2.4"
 DENO_VERSION="v2.9.9"
 ARCH="amd64"
 VENV=".build-linux-venv"

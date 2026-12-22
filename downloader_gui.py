@@ -17,6 +17,7 @@ import json
 import queue
 import shutil
 import signal
+import socket
 import tempfile
 import threading
 import subprocess
@@ -128,7 +129,7 @@ if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 APP_TITLE = f"Plume · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
@@ -192,7 +193,7 @@ def _filesystem_type(path):
         return ""
 
 
-def aria2_transfer_args(size_bytes=None, outdir=None, max_conns=None):
+def aria2_transfer_args(size_bytes=None, outdir=None, max_conns=None, rpc=None):
     """按 Motrix 的引擎调参思路生成 aria2c 传输参数（给 yt-dlp --downloader-args 用）。
 
     Motrix 会按文件大小、磁盘/文件系统决定 split、min-split-size、disk-cache、
@@ -234,12 +235,215 @@ def aria2_transfer_args(size_bytes=None, outdir=None, max_conns=None):
     # 长度等于全文件但内容为空壳的 .part，导致后续续传/改用内置下载器时出错。
     # aria2c 自己默认 --file-allocation=prealloc，yt-dlp 默认 none，这里显式 none。
     alloc = "none"
-    return (
+    args = (
         f"-x{conns} -s{conns} -k{min_split // mb}M --disk-cache={cache // mb}M "
         f"--file-allocation={alloc} --http-accept-gzip=false --remote-time=true "
         f"--connect-timeout=30 --timeout=30 --console-log-level=error "
         f"--retry-wait=2 --max-tries=10"
     )
+    if rpc:
+        port, secret = rpc
+        args += (f" --enable-rpc=true --rpc-listen-all=false"
+                 f" --rpc-listen-port={int(port)} --rpc-secret={secret}")
+    return args
+
+
+def aria_rpc_endpoint():
+    """为 aria2c 挑一个仅本机可访问的临时 RPC 端口与随机密钥。"""
+    port = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+    except OSError:
+        port = None
+    if not port:
+        return None
+    return port, os.urandom(8).hex()
+
+
+def aria_rpc_request(method, params, port, secret, timeout=0.25):
+    """调用本机 aria2c JSON-RPC；失败（服务尚未启动/已退出）返回 None。"""
+    import urllib.request
+    payload = json.dumps({
+        "jsonrpc": "2.0", "id": "plume",
+        "method": method,
+        "params": [f"token:{secret}"] + list(params or []),
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(port)}/jsonrpc", data=payload,
+        headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    return data.get("result") if isinstance(data, dict) else None
+
+
+def aria_rpc_active(port, secret, timeout=0.25):
+    """查询 aria2c RPC 当前活动任务的 (已完成字节, 总字节, 速度 B/s)。
+
+    aria2c 的进度读数是块缓冲的：输出被重定向到管道时，进度行往往要等到
+    缓冲满或进程退出才一起到达，界面看起来会从 0% 跳到 97% 甚至 100%。
+    直接通过 aria2c 自己的 JSON-RPC 轮询 completedLength/downloadSpeed，
+    三平台都能拿到真实、连续的进度，不依赖 stdout 刷新时机。
+    """
+    active = aria_rpc_request("aria2.tellActive", [], port, secret, timeout)
+    if not isinstance(active, list) or not active:
+        return None
+    # 正常情况下只有一个活动文件；若有多个，优先进行中的那个。
+    item = next((x for x in active if str(x.get("status") or "") == "active"), active[0])
+    try:
+        done = int(item.get("completedLength") or 0)
+        total = int(item.get("totalLength") or 0)
+        speed = int(item.get("downloadSpeed") or 0)
+    except (TypeError, ValueError):
+        return None
+    return done, total, speed
+
+
+def _win_child_pids(ppid):
+    """Windows：列出父进程下名字含 aria2 的直接子进程。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        TH32CS_SNAPPROCESS = 0x2
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap in (-1, 0xFFFFFFFF):
+            return []
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            out = []
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.th32ParentProcessID == ppid and "aria2" in str(pe.szExeFile).lower():
+                    out.append(int(pe.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+            return out
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return []
+
+
+def stop_aria_child_process(ppid, success):
+    """尽快结束已下载完成的 aria2c 子进程，保留 yt-dlp 需要的退出码语义。
+
+    启用 RPC 的 aria2c 下载完成后会一直驻留等待指令；aria2.shutdown 还要
+    等约 4 秒。直接给已完成的子进程发终止信号（Windows 用 TerminateProcess
+    指定 0/1 退出码）通常约 1 秒内退出，且成功/失败退出码正确。
+    """
+    try:
+        ppid = int(ppid)
+    except (TypeError, ValueError):
+        return False
+    if IS_WIN:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            ok_any = False
+            for pid in _win_child_pids(ppid):
+                handle = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+                if not handle:
+                    continue
+                try:
+                    if k32.TerminateProcess(handle, 0 if success else 1):
+                        ok_any = True
+                finally:
+                    k32.CloseHandle(handle)
+            return ok_any
+        except Exception:
+            return False
+    try:
+        out = subprocess.run(
+            ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="],
+            capture_output=True, text=True, timeout=3,
+            env=subprocess_env()).stdout
+    except Exception:
+        return False
+    kids = []
+    all_kids = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2:
+            continue
+        try:
+            pid, parent = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if parent != ppid:
+            continue
+        all_kids.append(pid)
+        if len(parts) >= 3 and "aria2" in parts[2].lower():
+            kids.append(pid)
+    targets = kids or all_kids
+    sent = False
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            sent = True
+        except OSError:
+            pass
+    return sent
+
+
+def aria_rpc_from_args(args):
+    """从 --downloader-args 的 aria2c 参数里取回 RPC 端口和密钥。"""
+    try:
+        idx = args.index("--downloader-args")
+        raw = str(args[idx + 1])
+    except (ValueError, IndexError):
+        return None
+    if not raw.startswith("aria2c:"):
+        return None
+    mp = re.search(r"--rpc-listen-port=(\d+)", raw)
+    ms = re.search(r"--rpc-secret=([^\s\"']+)", raw)
+    if not mp or not ms:
+        return None
+    return int(mp.group(1)), ms.group(1)
+
+
+def fmt_speed_bps(bps):
+    try:
+        bps = float(bps)
+    except (TypeError, ValueError):
+        return ""
+    if bps <= 0:
+        return ""
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f}MiB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f}KiB/s"
+    return f"{bps:.0f}B/s"
+
+
+def fmt_eta_sec(sec):
+    try:
+        sec = int(max(0, float(sec)))
+    except (TypeError, ValueError):
+        return ""
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
 
 
 def normalize_proxy(value):
@@ -489,6 +693,7 @@ class ProgressTracker:
 
     def __init__(self, info=None):
         self.info = info or {}
+        self._lock = threading.RLock()
         self.formats = {}
         for f in self.info.get("formats") or []:
             fid = str(f.get("format_id") or "")
@@ -522,34 +727,36 @@ class ProgressTracker:
         parts = [p.strip() for p in str(ids).split("+") if p.strip()]
         if not parts:
             return
-        self.weights = [self._weight_for(p) for p in parts]
-        # HLS 音频流（233/234）常没有 filesize/tbr，权重会退化成 1，导致视频
-        # 下完后进度一直卡在 100.0% 直到音频结束。多流任务里给这种缺元数据的
-        # 音频一个约 2% 的权重，进度在合并前还能从 98% 平滑走到 100%。
-        if len(parts) > 1:
-            total = sum(self.weights) or 1.0
-            for i, p in enumerate(parts):
-                f = self.formats.get(p) or {}
-                has_size = bool(f.get("filesize") or f.get("filesize_approx")
-                                or f.get("tbr") or f.get("abr"))
-                if (not has_size and format_is_audio_only(f)
-                        and self.weights[i] <= total * 0.02):
-                    self.weights[i] = total * 0.02
-        old = self.file_pcts
-        self.file_pcts = [0.0] * len(parts)
-        for i in range(min(len(old), len(self.file_pcts))):
-            self.file_pcts[i] = old[i]
+        with self._lock:
+            self.weights = [self._weight_for(p) for p in parts]
+            # HLS 音频流（233/234）常没有 filesize/tbr，权重会退化成 1，导致视频
+            # 下完后进度一直卡在 100.0% 直到音频结束。多流任务里给这种缺元数据的
+            # 音频一个约 2% 的权重，进度在合并前还能从 98% 平滑走到 100%。
+            if len(parts) > 1:
+                total = sum(self.weights) or 1.0
+                for i, p in enumerate(parts):
+                    f = self.formats.get(p) or {}
+                    has_size = bool(f.get("filesize") or f.get("filesize_approx")
+                                    or f.get("tbr") or f.get("abr"))
+                    if (not has_size and format_is_audio_only(f)
+                            and self.weights[i] <= total * 0.02):
+                        self.weights[i] = total * 0.02
+            old = self.file_pcts
+            self.file_pcts = [0.0] * len(parts)
+            for i in range(min(len(old), len(self.file_pcts))):
+                self.file_pcts[i] = old[i]
 
     def on_destination(self):
-        if self.seen_destination > 0:
-            # 开始下载下一个文件：上一个文件必然已经完成
-            self.file_pcts[self.file_index] = 100.0
-            self.file_index += 1
-            if self.file_index >= len(self.file_pcts):
-                self.file_pcts.append(0.0)
-                self.weights.append(1.0)
-        self.seen_destination += 1
-        self.started = True
+        with self._lock:
+            if self.seen_destination > 0:
+                # 开始下载下一个文件：上一个文件必然已经完成
+                self.file_pcts[self.file_index] = 100.0
+                self.file_index += 1
+                if self.file_index >= len(self.file_pcts):
+                    self.file_pcts.append(0.0)
+                    self.weights.append(1.0)
+            self.seen_destination += 1
+            self.started = True
 
     def update(self, pct, frag_done=None, frag_total=None):
         try:
@@ -569,18 +776,20 @@ class ProgressTracker:
                     pct = min(pct, cap)
             except (TypeError, ValueError):
                 pass
-        cur = max(self.file_pcts[self.file_index], pct)
-        self.file_pcts[self.file_index] = cur
-        self.started = True
-        return self.aggregate()
+        with self._lock:
+            cur = max(self.file_pcts[self.file_index], pct)
+            self.file_pcts[self.file_index] = cur
+            self.started = True
+            return self.aggregate()
 
     def aggregate(self):
-        total_w = sum(self.weights) or 1.0
-        done = 0.0
-        for i, p in enumerate(self.file_pcts):
-            w = self.weights[i] if i < len(self.weights) else 1.0
-            done += w * p
-        return done / total_w
+        with self._lock:
+            total_w = sum(self.weights) or 1.0
+            done = 0.0
+            for i, p in enumerate(self.file_pcts):
+                w = self.weights[i] if i < len(self.weights) else 1.0
+                done += w * p
+            return done / total_w
 
 
 class DownloadJob:
@@ -2293,9 +2502,12 @@ class App(tk.Tk):
             aria = find_aria2c()
         ca = (aria.parent / "cacert.pem") if (not use_hls and aria) else None
         if not use_hls and aria and aria.is_file() and not native:
-            # 按 Motrix 思路：文件大小 + 文件系统决定连接数/分片/缓存/预分配
+            # 按 Motrix 思路：文件大小 + 文件系统决定连接数/分片/缓存/预分配；
+            # 同时开本机临时 RPC，用真实字节数/速度驱动界面进度（aria2c 的
+            # 控制台进度行在管道里是块缓冲的，不能及时刷新 UI）。
             dargs = aria2_transfer_args(self._size_estimate(), outdir,
-                                        max_conns=aria_conns)
+                                        max_conns=aria_conns,
+                                        rpc=aria_rpc_endpoint())
             if ca and ca.is_file():
                 # 正斜杠 + 引号：路径里有空格（如 D:\InvoVault for windows）时，
                 # 不加引号会被 shlex 拆成两段，aria2c 直接退出。
@@ -2607,7 +2819,8 @@ class App(tk.Tk):
             log = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
             log.write("\n" + "=" * 70 + "\n")
             log.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-            log.write(" ".join(f'"{a}"' if " " in str(a) else str(a) for a in args) + "\n")
+            safe_args = [re.sub(r"--rpc-secret=\S+", "--rpc-secret=***", str(a)) for a in args]
+            log.write(" ".join(f'"{a}"' if " " in str(a) else str(a) for a in safe_args) + "\n")
             log.flush()
         except OSError:
             log = None
@@ -2625,6 +2838,56 @@ class App(tk.Tk):
 
         def stage(text):
             self.post(lambda t=text: self._set_stage_status(job.iid, t))
+
+        # aria2c 的 stdout 进度行在管道中会被块缓冲（几行凑满缓冲区或进程退出
+        # 才一起输出），只在日志里解析会出现“0% → 97%”的假跳变。这里额外通过
+        # aria2c 的本地 JSON-RPC 轮询真实已完成字节数与速度，持续更新界面。
+        rpc_cfg = aria_rpc_from_args(args) if aria_dl else None
+        stop_rpc = threading.Event()
+        rpc_thread = None
+        if rpc_cfg and tracker is not None:
+            def aria_progress_loop(cfg=rpc_cfg):
+                stopped_gids = set()
+                while not stop_rpc.is_set():
+                    if job.pause_event.is_set() or job.cancel_event.is_set():
+                        break
+                    try:
+                        res = aria_rpc_active(cfg[0], cfg[1], timeout=0.25)
+                        if res is not None:
+                            done, total, speed = res
+                            if total > 0 and done >= 0:
+                                pct = min(100.0, done * 100.0 / total)
+                                total_pct = tracker.update(pct)
+                                sp_text = fmt_speed_bps(speed)
+                                if sp_text and speed > 0 and done < total:
+                                    eta_text = fmt_eta_sec((total - done) / speed)
+                                else:
+                                    eta_text = ""
+                                if not (job.pause_event.is_set() or job.cancel_event.is_set()):
+                                    self.post(lambda v=total_pct, s=sp_text, e=eta_text:
+                                              self._set_progress(job.iid, v, s, e))
+                        else:
+                            # 启用了 RPC 的 aria2c 下载完成后会驻留等指令；检测到
+                            # 当前任务结束时终止它（保留成功/失败退出码），让 yt-dlp
+                            # 立刻进入下一路音频或合并。
+                            stopped = aria_rpc_request(
+                                "aria2.tellStopped", [0, 20], cfg[0], cfg[1], timeout=0.25)
+                            if isinstance(stopped, list) and stopped:
+                                item = stopped[-1]
+                                gid = str(item.get("gid") or "")
+                                if gid not in stopped_gids:
+                                    stopped_gids.add(gid)
+                                    ok_task = str(item.get("status") or "") == "complete"
+                                    if not stop_aria_child_process(p.pid, ok_task):
+                                        aria_rpc_request(
+                                            "aria2.shutdown", [], cfg[0], cfg[1], timeout=0.25)
+                                    stop_rpc.wait(0.25)
+                                    continue
+                    except Exception:
+                        pass
+                    stop_rpc.wait(0.35)
+            rpc_thread = threading.Thread(target=aria_progress_loop, daemon=True)
+            rpc_thread.start()
 
         try:
             assert p.stdout is not None
@@ -2714,6 +2977,9 @@ class App(tk.Tk):
                     pass
             rc = p.returncode if p.returncode is not None else -1
         finally:
+            stop_rpc.set()
+            if rpc_thread is not None:
+                rpc_thread.join(timeout=1.0)
             with job.proc_lock:
                 if job.proc is p:
                     job.proc = None

@@ -6,7 +6,7 @@
 
 > 仅用于下载你有权保存的内容。请遵守 YouTube、B站等网站的服务条款及当地法律。
 
-> **当前版本 v1.2.3**：三个平台统一为 Plume，均内置 Deno。配置目录继续沿用 `VideoDownloader`，老用户升级不丢设置。
+> **当前版本 v1.2.4**：三个平台统一为 Plume，均内置 Deno。配置目录继续沿用 `VideoDownloader`，老用户升级不丢设置。
 
 ---
 
@@ -24,7 +24,7 @@
 - **代理可配**：YouTube 可走代理，B站默认直连；两个站点可使用不同的 cookies。
 - **下载加速**：YouTube 1080P 及以上 HLS 可用时优先原生 16 分片并发；其余直链使用 aria2c 最多 16 连接（Windows、macOS 内置，Linux 用系统 aria2 包），多连接被中断时先降为 8 连接断点续传，仍失败再回退内置下载器。
 - **三平台内置 Deno**：Windows / macOS / Linux 发布包都自带对应架构的 Deno 单文件可执行程序，无需用户另装。
-- **下载阶段可见**：点击下载后状态列会显示准备格式、获取 HLS 分片列表、aria2c 连接、传递 cookies 等阶段，不会长时间停在“准备中”。
+- **下载阶段可见**：点击下载后状态列会显示准备格式、获取 HLS 分片列表、aria2c 连接、传递 cookies 等阶段；aria2c 下载通过本机 RPC 实时刷新进度、速度和剩余时间，不会长时间停在“准备中”或到结束才跳到 100%。
 - **错误行内提示**：解析/下载失败直接在界面显示中文原因，不弹模态窗。
 - **Linux / macOS 预览正常**：打包版补齐 Pillow Tk 依赖，封面缩略图可正常显示；Linux 窗口/任务栏使用 Plume 图标。
 - **完全独立**：源码模式优先使用 `vendor/yt_dlp`；打包版内置 pip 收集的 yt-dlp，不依赖系统 Python 或 yt-dlp。
@@ -35,9 +35,9 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows | `plume-1.2.3-windows.zip` | 免安装便携版，解压后双击 `Plume.exe`；内置 ffmpeg、aria2c、Deno |
-| macOS（Intel） | `plume-1.2.3-macos-x64.zip` | 解压得到 `Plume.app`，拖入“应用程序”；内置 ffmpeg、aria2c、Deno；Apple Silicon 走 Rosetta 2 |
-| Linux（amd64） | `plume_1.2.3_amd64.deb` | `sudo apt install ./plume_1.2.3_amd64.deb`；安装到 `/opt/plume`，系统依赖 `ffmpeg`、`aria2`、`xdg-utils`，内置 Deno |
+| Windows | `plume-1.2.4-windows.zip` | 免安装便携版，解压后双击 `Plume.exe`；内置 ffmpeg、aria2c、Deno |
+| macOS（Intel） | `plume-1.2.4-macos-x64.zip` | 解压得到 `Plume.app`，拖入“应用程序”；内置 ffmpeg、aria2c、Deno；Apple Silicon 走 Rosetta 2 |
+| Linux（amd64） | `plume_1.2.4_amd64.deb` | `sudo apt install ./plume_1.2.4_amd64.deb`；安装到 `/opt/plume`，系统依赖 `ffmpeg`、`aria2`、`xdg-utils`，内置 Deno |
 
 > Windows exe 与 macOS App 未做代码签名，首次运行可能被 SmartScreen / Gatekeeper 拦截：Windows 点“更多信息 → 仍要运行”，macOS 右键 App → 打开。
 >
@@ -47,7 +47,7 @@
 
 ## Windows：源码运行
 
-> 不想装 Python？直接下载 Release 里的 `plume-1.2.3-windows.zip`，解压双击 `Plume.exe` 即可。以下是从源码运行/二次打包的步骤。
+> 不想装 Python？直接下载 Release 里的 `plume-1.2.4-windows.zip`，解压双击 `Plume.exe` 即可。以下是从源码运行/二次打包的步骤。
 
 ### 1. 安装 Python
 
@@ -121,7 +121,7 @@ py -m PyInstaller --noconfirm --clean --windowed --name Plume --icon AppIcon.ico
 
 ### 方案 A：发布包（推荐给普通用户）
 
-1. 从 [Releases](../../releases/latest) 下载 `plume-1.2.3-macos-x64.zip`；
+1. 从 [Releases](../../releases/latest) 下载 `plume-1.2.4-macos-x64.zip`；
 2. 解压得到 `Plume.app`，拖到“应用程序”文件夹；
 3. 首次打开若提示“无法验证开发者”：右键 App → **打开** → 再点“打开”。也可以在终端执行 `xattr -cr /Applications/Plume.app`。
 
@@ -167,7 +167,7 @@ brew install ffmpeg
 ### 方案 A：.deb 安装包（Debian / Ubuntu，amd64）
 
 ```bash
-sudo apt install ./plume_1.2.3_amd64.deb
+sudo apt install ./plume_1.2.4_amd64.deb
 ```
 
 安装后：
@@ -195,7 +195,7 @@ python3 downloader_gui.py
 ./build_linux_deb.sh
 ```
 
-输出 `dist/plume_1.2.3_amd64.deb`。详细说明见 [docs/BUILD.md](docs/BUILD.md)。
+输出 `dist/plume_1.2.4_amd64.deb`。详细说明见 [docs/BUILD.md](docs/BUILD.md)。
 
 ---
 
@@ -297,7 +297,7 @@ python3 -m pip install --upgrade --target vendor "yt-dlp[default]"
 ### 打包
 
 - macOS：`./build_mac.command` → `dist/Plume.app`
-- Linux：`./build_linux_deb.sh` → `dist/plume_1.2.3_amd64.deb`
+- Linux：`./build_linux_deb.sh` → `dist/plume_1.2.4_amd64.deb`
 - Windows / 三平台统一发布：由 GitHub Actions 的 `release.yml` 在推送 `v*` 标签时自动完成。
 
 详细说明见 [docs/BUILD.md](docs/BUILD.md)。
@@ -317,11 +317,11 @@ A：右键 App → 打开；或执行 `xattr -cr /Applications/Plume.app`。
 
 **Q：YouTube 只有 1080P，没有 1440P/4K？**
 
-A：确认使用 v1.2.3 发布包（内置 Deno 与 yt-dlp-ejs）。新版会自动轮换客户端组合重试并争取带 HLS 的完整格式列表；源码模式建议安装 Deno（或把 deno 放到 `build_bin/`、PATH），并确认 `vendor/yt_dlp_ejs` 存在。
+A：确认使用 v1.2.4 发布包（内置 Deno 与 yt-dlp-ejs）。新版会自动轮换客户端组合重试并争取带 HLS 的完整格式列表；源码模式建议安装 Deno（或把 deno 放到 `build_bin/`、PATH），并确认 `vendor/yt_dlp_ejs` 存在。
 
 **Q：YouTube 提示“Sign in to confirm you're not a bot”，但浏览器能正常看？**
 
-A：浏览器通常带着已登录的 YouTube cookies，而工具默认是未登录会话。先在设置里导入浏览器导出的 YouTube `cookies.txt`；若仍失败，再换代理节点。代理地址直接填 `127.0.0.1:端口`（例如 Clash Verge 默认混合端口 `7897`，v2rayN 默认 `10808`），不要带 `http://` 前缀。v1.2.3 会自动轮换多个客户端组合重试，但不能绕过 YouTube 对出口 IP 的登录验证。
+A：浏览器通常带着已登录的 YouTube cookies，而工具默认是未登录会话。先在设置里导入浏览器导出的 YouTube `cookies.txt`；若仍失败，再换代理节点。代理地址直接填 `127.0.0.1:端口`（例如 Clash Verge 默认混合端口 `7897`，v2rayN 默认 `10808`），不要带 `http://` 前缀。v1.2.4 会自动轮换多个客户端组合重试，但不能绕过 YouTube 对出口 IP 的登录验证。
 
 **Q：B站只能下 480P/720P**  
 A：未登录时 B站只给低清晰度。在设置里配置 B站 cookies（大会员账号可下 1080P+）。
@@ -334,7 +334,7 @@ A：在 cmd 里运行 `启动下载器.bat` 查看报错；通常是没装 Pytho
 
 **Q：Linux 上安装 deb 时提示缺少依赖？**
 
-A：先执行 `sudo apt update`，再用 `sudo apt install ./plume_1.2.3_amd64.deb` 让 apt 自动补齐依赖。
+A：先执行 `sudo apt update`，再用 `sudo apt install ./plume_1.2.4_amd64.deb` 让 apt 自动补齐依赖。
 
 ---
 
