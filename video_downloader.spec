@@ -77,8 +77,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Plume",
         "CFBundleDisplayName": "Plume",
-        "CFBundleShortVersionString": "1.2.1",
-        "CFBundleVersion": "1.2.1",
+        "CFBundleShortVersionString": "1.2.2",
+        "CFBundleVersion": "1.2.2",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "11.0",
         "LSApplicationCategoryType": "public.app-category.utilities",

@@ -128,7 +128,7 @@ if _VENDOR.is_dir() and not (FROZEN and IS_WIN):
     sys.path.insert(0, str(_VENDOR))
 
 # ---------- 配置 ----------
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_TITLE = f"Plume · YouTube / B站 · v{APP_VERSION}"
 HERE = SCRIPT_DIR
 CONFIG_FILE = app_data_dir() / "config.json"
@@ -192,7 +192,7 @@ def _filesystem_type(path):
         return ""
 
 
-def aria2_transfer_args(size_bytes=None, outdir=None):
+def aria2_transfer_args(size_bytes=None, outdir=None, max_conns=None):
     """按 Motrix 的引擎调参思路生成 aria2c 传输参数（给 yt-dlp --downloader-args 用）。
 
     Motrix 会按文件大小、磁盘/文件系统决定 split、min-split-size、disk-cache、
@@ -214,17 +214,22 @@ def aria2_transfer_args(size_bytes=None, outdir=None):
     if network_fs:
         conns, min_split, cache = 2, 20 * mb, 16 * mb
     elif tier == "small":
-        conns, min_split, cache = 8, 1 * mb, 32 * mb
+        conns, min_split, cache = 16, 1 * mb, 32 * mb
     elif tier == "medium":
         conns, min_split, cache = 16, 4 * mb, 32 * mb
     elif tier == "large":
-        conns, min_split, cache = 32, 10 * mb, 64 * mb
+        conns, min_split, cache = 16, 10 * mb, 64 * mb
     else:
-        conns, min_split, cache = 64, 20 * mb, 64 * mb
-    # 视频站/代理对单服务器并发连接很敏感：16 路多连接经代理时经常被中途掐断，
-    # aria2c 任一路失败就整条以 exit code 1 退出。降到 8 路仍明显快于内置下载器，
-    # 但连接被重置的概率低得多。
-    conns = min(conns, 8)
+        conns, min_split, cache = 16, 20 * mb, 64 * mb
+    # aria2c 的 --max-connection-per-server 上限是 16。YouTube 等站点对单连接
+    # 限速明显（实测单连接约 0.5 MiB/s；8 连接约 3 MiB/s；16 连接可达 9 MiB/s），
+    # 所以常规磁盘上统一用 16 连接；网络盘仍用 2 连接避免把 NAS 打满。
+    conns = min(conns, 16)
+    if max_conns:
+        try:
+            conns = max(1, min(conns, int(max_conns)))
+        except (TypeError, ValueError):
+            pass
     # 不预分配：falloc/prealloc 在磁盘紧张、FAT/exFAT/网络盘或异常退出后会留下
     # 长度等于全文件但内容为空壳的 .part，导致后续续传/改用内置下载器时出错。
     # aria2c 自己默认 --file-allocation=prealloc，yt-dlp 默认 none，这里显式 none。
@@ -237,6 +242,13 @@ def aria2_transfer_args(size_bytes=None, outdir=None):
     )
 
 
+def normalize_proxy(value):
+    """允许用户填 127.0.0.1:7897 或 http://127.0.0.1:7897；内部统一存 host:port。"""
+    p = str(value or "").strip()
+    p = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", p).strip()
+    return p.rstrip("/")
+
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     try:
@@ -247,6 +259,7 @@ def load_config():
     # 兼容旧版本里保存成 "/usr/bin/ffmpeg" 这类可执行文件路径的写法
     if cfg.get("ffmpeg_dir"):
         cfg["ffmpeg_dir"] = ffmpeg_dir_from_setting(cfg["ffmpeg_dir"])
+    cfg["proxy"] = normalize_proxy(cfg.get("proxy"))
     return cfg
 
 
@@ -352,7 +365,8 @@ def find_js_runtimes():
         home = Path.home()
         dirs += [home / ".deno" / "bin", home / ".bun" / "bin"]
     else:
-        dirs = [RES_DIR / "bin", SCRIPT_DIR / "bin", RES_DIR, SCRIPT_DIR]
+        dirs = [RES_DIR / "bin", SCRIPT_DIR / "bin", SCRIPT_DIR / "build_bin",
+                RES_DIR, SCRIPT_DIR]
         dirs += [Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin"),
                  Path.home() / ".deno" / "bin", Path.home() / ".bun" / "bin"]
         nvm = Path.home() / ".nvm" / "versions" / "node"
@@ -400,6 +414,70 @@ def find_ytdlp():
 
 # ---------- 下载进度聚合与任务状态 ----------
 
+def format_is_storyboard(f):
+    """YouTube 的 storyboard（mhtml/jpg/png 缩略图拼图）不是可播放媒体。"""
+    f = f or {}
+    return (str(f.get("ext") or "").lower() in ("mhtml", "jpg", "jpeg", "png", "webp")
+            or str(f.get("protocol") or "").lower().startswith("mhtml"))
+
+
+def format_is_audio_only(f):
+    """判断 yt-dlp 格式是否为纯音频。
+
+    HLS 音频流（如 YouTube 的 233/234）可能没有 acodec 字段，需结合
+    video_ext / audio_ext / resolution 判断，不能只依赖 acodec。
+    storyboard 缩略图也不应被当成音频。
+    """
+    f = f or {}
+    if format_is_storyboard(f):
+        return False
+    if (f.get("vcodec") or "none") != "none":
+        return False
+    if (f.get("acodec") or "none") not in ("none", ""):
+        return True
+    if str(f.get("video_ext") or "").lower() == "none":
+        return True
+    if str(f.get("audio_ext") or "").lower() not in ("", "none"):
+        return True
+    if "audio only" in str(f.get("resolution") or "").lower():
+        return True
+    return False
+
+
+def format_tier(f):
+    """返回通常意义上的分辨率档次：竖屏 1080x1920 视为 1080p，而非 1920p。"""
+    f = f or {}
+    try:
+        w = int(f.get("width") or 0)
+    except (TypeError, ValueError):
+        w = 0
+    try:
+        h = int(f.get("height") or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if w > 0 and h > 0:
+        return min(w, h)
+    return h
+
+
+def format_resolution_label(f):
+    """格式表里显示真实宽高，避免竖屏视频被误显示成 1920p/2160p。"""
+    f = f or {}
+    try:
+        w = int(f.get("width") or 0)
+    except (TypeError, ValueError):
+        w = 0
+    try:
+        h = int(f.get("height") or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if w > 0 and h > 0:
+        return f"{w}×{h}"
+    if h > 0:
+        return f"{h}p"
+    return str(f.get("resolution") or "视频")
+
+
 class ProgressTracker:
     """把 yt-dlp / aria2c 的进度行聚合成单调递增的总体百分比。
 
@@ -445,6 +523,18 @@ class ProgressTracker:
         if not parts:
             return
         self.weights = [self._weight_for(p) for p in parts]
+        # HLS 音频流（233/234）常没有 filesize/tbr，权重会退化成 1，导致视频
+        # 下完后进度一直卡在 100.0% 直到音频结束。多流任务里给这种缺元数据的
+        # 音频一个约 2% 的权重，进度在合并前还能从 98% 平滑走到 100%。
+        if len(parts) > 1:
+            total = sum(self.weights) or 1.0
+            for i, p in enumerate(parts):
+                f = self.formats.get(p) or {}
+                has_size = bool(f.get("filesize") or f.get("filesize_approx")
+                                or f.get("tbr") or f.get("abr"))
+                if (not has_size and format_is_audio_only(f)
+                        and self.weights[i] <= total * 0.02):
+                    self.weights[i] = total * 0.02
         old = self.file_pcts
         self.file_pcts = [0.0] * len(parts)
         for i in range(min(len(old), len(self.file_pcts))):
@@ -503,10 +593,7 @@ class DownloadJob:
         self.outdir = outdir
         self.fmt = fmt
         self.selected_format = selected_format
-        self.audio_only = bool(
-            selected_format
-            and (selected_format.get("vcodec") or "none") == "none"
-            and (selected_format.get("acodec") or "none") not in ("none", ""))
+        self.audio_only = bool(selected_format and format_is_audio_only(selected_format))
         self.expected_height = int(expected_height or 0)
         self.cancel_event = threading.Event()
         self.pause_event = threading.Event()
@@ -935,7 +1022,7 @@ class App(tk.Tk):
         ft.pack(fill="both", expand=True, pady=(8, 0))
         cols = ("id", "ext", "res", "fps", "vcodec", "size")
         self.fmt_tree = ttk.Treeview(ft, columns=cols, show="headings", height=6)
-        for c, w, t in zip(cols, (70, 60, 90, 60, 110, 90),
+        for c, w, t in zip(cols, (58, 68, 96, 48, 104, 82),
                            ("ID", "容器", "分辨率", "帧率", "编码", "大小")):
             self.fmt_tree.heading(c, text=t)
             self.fmt_tree.column(c, width=w, anchor="center")
@@ -1121,24 +1208,26 @@ class App(tk.Tk):
                 args += ["--js-runtimes", rt]
             if client:
                 args += ["--extractor-args", f"youtube:player_client={client}"]
-            else:
-                # 带 cookies 时 yt-dlp 默认把 web_embedded 排在前面（最高 1080P）；
-                # 明确指定客户端顺序：visionos 通常能给出 1440P/4K 完整格式，
-                # 其余几个只在它不可用时兜底。
+            elif use_ck:
+                # 带 cookies 时优先支持 cookies 且能给出高分辨率的客户端；
+                # 其余客户端只在它失败时兜底。
                 args += ["--extractor-args",
-                         "youtube:player_client=visionos,tv_downgraded,web_embedded,web_safari,web"]
+                         "youtube:player_client=tv_samsung,tv_downgraded,web_embedded,web_safari,web"]
+            else:
+                # 与 yt-dlp 默认客户端一致：tv_samsung + visionos。旧版固定为
+                # visionos,tv_downgraded,web_embedded,... 在这类 4K 视频上只返回
+                # 1080P 及以下的 HLS 格式，导致解析不到 1440P/2160P。
+                args += ["--extractor-args",
+                         "youtube:player_client=tv_samsung,visionos"]
         return args
 
     @staticmethod
     def _max_video_height(info):
         best = 0
         for f in (info or {}).get("formats") or []:
-            if (f.get("vcodec") or "none") == "none":
+            if format_is_storyboard(f) or format_is_audio_only(f):
                 continue
-            try:
-                best = max(best, int(f.get("height") or 0))
-            except (TypeError, ValueError):
-                pass
+            best = max(best, format_tier(f))
         return best
 
     def _resolve_info_try(self, url, **kwargs):
@@ -1174,30 +1263,101 @@ class App(tk.Tk):
         else:
             return info
 
-        def _enough(height):
-            return height >= 1440 if target is None else height >= target
+        want = want.strip()
+
+        def _has_hls(info_obj, height):
+            """目标档位是否有 HLS 格式（YouTube HLS 可用时原生分片并发更快）。"""
+            if height < 1080:
+                return True
+            for f in (info_obj or {}).get("formats") or []:
+                if format_is_audio_only(f):
+                    continue
+                if (str(f.get("protocol") or "").startswith("m3u8")
+                        and format_tier(f) == height):
+                    return True
+            return False
+
+        def _enough(height, info_obj=None):
+            ok_h = height >= 1440 if target is None else height >= target
+            if not ok_h:
+                return False
+            if info_obj is None:
+                return True
+            # 例如 4K 只拿到 DASH 格式时，再换客户端试一次，争取拿到 HLS 4K
+            # （原生 16 分片并发比 aria2c 更稳更快）。
+            return _has_hls(info_obj, height)
 
         best, best_h, best_no_ck = info, self._max_video_height(info), False
-        if _enough(best_h):
+        if _enough(best_h, best):
             return best
-        alt_nc = None
-        if self._cookies_active(url):
-            alt_nc = self._resolve_info_try(url, use_cookies=False)
-            h = self._max_video_height(alt_nc) if alt_nc else 0
-            if h > best_h:
-                best, best_h, best_no_ck = alt_nc, h, True
-                if _enough(best_h):
-                    self._no_cookies_for_this = True
-                    return best
-        alt = self._resolve_info_try(url)
-        h = self._max_video_height(alt) if alt else 0
-        if h > best_h:
-            best, best_h, best_no_ck = alt, h, False
+
+        # 依次尝试：去 cookies 重试、高分辨率客户端组合、兜底组合。
+        # YouTube 偶尔会对某次请求返回机器人校验或残缺格式列表，不同客户端的
+        # 结果可能不同；选择实际解析到最高分辨率的那个结果。与首次解析完全
+        # 相同的组合不重复请求。
+        ck_active = self._cookies_active(url)
+        used = getattr(self, "_resolve_used", None) or (
+            ck_active, "tv_samsung,tv_downgraded,web_embedded,web_safari,web"
+            if ck_active else "tv_samsung,visionos")
+        seen = {(bool(used[0]), str(used[1]))}
+        attempts = []
+        if ck_active:
+            attempts.append({"use_cookies": False})
+        attempts += [
+            {"use_cookies": False, "client": "tv_samsung,visionos"},
+            # 实测不同时间点各客户端可用性会来回变化：有时默认组合被机器人
+            # 校验拦住，而单独 visionos 却能返回带 HLS 4K/1440P 的完整列表。
+            {"use_cookies": False, "client": "visionos"},
+            {"use_cookies": False,
+             "client": "tv_samsung,tv_downgraded,web_embedded,web_safari,web"},
+            {"use_cookies": False, "client": "tv_samsung"},
+            {"use_cookies": False,
+             "client": "tv_downgraded,web_embedded,web_safari,web"},
+        ]
+        if ck_active:
+            attempts += [
+                {"use_cookies": True, "client": "tv_samsung,visionos"},
+                {"use_cookies": True, "client": "visionos"},
+                {"use_cookies": True,
+                 "client": "tv_samsung,tv_downgraded,web_embedded,web_safari,web"},
+                {"use_cookies": True, "client": "tv_samsung"},
+            ]
+        for kw in attempts:
+            eff_ck = bool(kw.get("use_cookies", True) and self._cookies_active(url))
+            norm_client = kw.get("client") or (
+                "tv_samsung,tv_downgraded,web_embedded,web_safari,web"
+                if eff_ck else "tv_samsung,visionos")
+            key = (eff_ck, norm_client)
+            if key in seen:
+                continue
+            seen.add(key)
+            alt = self._resolve_info_try(url, **kw)
+            h = self._max_video_height(alt) if alt else 0
+            better = h > best_h
+            # 同分辨率但补上了 HLS 格式（如 4K 的 625/1440P 的 620）也采用。
+            if (not better and alt and h == best_h and h >= 1080
+                    and _has_hls(alt, h) and not _has_hls(best, best_h)):
+                better = True
+            if better:
+                best, best_h = alt, h
+                best_no_ck = not eff_ck
+                self._resolve_used = (eff_ck, norm_client)
+                if _enough(best_h, best):
+                    break
+            # 换组合后既没有更高分辨率、也没有补上 HLS：不必再换下去。
+            # 视频本身很可能只到这一档，避免每次解析都多等几十秒。
+            elif h > 0 and h >= best_h:
+                break
         # 记住最终选中的解析结果是否要带 cookies，下载时保持一致
         self._no_cookies_for_this = best_no_ck
         return best
 
     def _resolve_worker(self, url):
+        ck_active = self._cookies_active(url)
+        self._resolve_used = (
+            ck_active,
+            "tv_samsung,tv_downgraded,web_embedded,web_safari,web"
+            if ck_active else "tv_samsung,visionos")
         args = self._base_args(url) + ["-J", "--no-flat-playlist", url]
         try:
             r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
@@ -1209,23 +1369,56 @@ class App(tk.Tk):
             self.post(lambda: self._resolve_fail(str(e)))
             return
 
-        # 带 cookies 反而被拒时，去掉 cookies 再试一次。
-        # 实测案例：同一视频带 cookies 报 Video unavailable，不带则 720p 正常。
-        if (r.returncode != 0 or not r.stdout.strip()) and self._cookies_active(url):
+        # 解析失败时换客户端/去掉 cookies 重试：
+        # - YouTube 偶尔对单次请求返回机器人校验或残缺格式列表；
+        # - 带 cookies 反而被拒时，去掉 cookies 往往就正常。
+        if r.returncode != 0 or not r.stdout.strip():
             err = (r.stderr or "").lower()
-            if "unavailable" in err or "private" in err:
+            if self._cookies_active(url) and ("unavailable" in err or "private" in err):
                 self.post(lambda: self.show_banner(
                     "带 cookies 解析失败，正在不带 cookies 重试一次…", "info"))
-                args2 = self._base_args(url, use_cookies=False) + ["-J", "--no-flat-playlist", url]
+            ck_active = self._cookies_active(url)
+            if site(url) == "youtube":
+                fallback_attempts = []
+                if ck_active:
+                    fallback_attempts.append({"use_cookies": False})
+                fallback_attempts += [
+                    {"use_cookies": False, "client": "tv_samsung,visionos"},
+                    {"use_cookies": False, "client": "visionos"},
+                    {"use_cookies": False,
+                     "client": "tv_samsung,tv_downgraded,web_embedded,web_safari,web"},
+                    {"use_cookies": False, "client": "tv_samsung"},
+                    {"use_cookies": False,
+                     "client": "tv_downgraded,web_embedded,web_safari,web"},
+                ]
+            elif ck_active:
+                fallback_attempts = [{"use_cookies": False}]
+            else:
+                fallback_attempts = []
+            seen = {(ck_active, "tv_samsung,tv_downgraded,web_embedded,web_safari,web"
+                            if ck_active else "tv_samsung,visionos")}
+            for kw in fallback_attempts:
+                eff_ck = bool(kw.get("use_cookies", True) and self._cookies_active(url))
+                norm_client = kw.get("client") or (
+                    "tv_samsung,tv_downgraded,web_embedded,web_safari,web"
+                    if eff_ck else "tv_samsung,visionos")
+                key = (eff_ck, norm_client)
+                if key in seen:
+                    continue
+                seen.add(key)
                 try:
-                    r2 = subprocess.run(args2, capture_output=True, text=True, encoding="utf-8",
-                                        errors="replace", timeout=120, env=subprocess_env())
-                    if r2.returncode == 0 and r2.stdout.strip():
-                        r = r2
-                        # 记住这个视频要避开 cookies，下载时沿用同样选择
-                        self._no_cookies_for_this = True
+                    rr = subprocess.run(
+                        self._base_args(url, **kw) + ["-J", "--no-flat-playlist", url],
+                        capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=120, env=subprocess_env())
                 except Exception:
-                    pass
+                    continue
+                if rr.returncode == 0 and rr.stdout.strip():
+                    r = rr
+                    self._resolve_used = (eff_ck, norm_client)
+                    if not eff_ck:
+                        self._no_cookies_for_this = True
+                    break
 
         if r.returncode != 0 or not r.stdout.strip():
             self.post(lambda: self._resolve_fail(self._pretty_error(r.stderr, url)))
@@ -1270,9 +1463,11 @@ class App(tk.Tk):
             return ("该站点这次没给出所选清晰度的格式（YouTube 限流或解析结果残缺时常见）。\n"
                     "程序不会悄悄降级到低分辨率：请稍后重试，或手动把清晰度调低一档。")
         if "Sign in to confirm" in s or "not a bot" in s:
-            return ("YouTube 判定这个 IP 可疑（不是链接问题）。\n"
-                    "① 设置里换一条代理（当前 {p}）——换 VPN 节点最容易解决；\n"
-                    "② 或在设置里导入浏览器 cookies，任何 IP 都能过。").replace("{p}", str(self.cfg.get("proxy")))
+            return ("YouTube 判定当前代理出口或自动化客户端可疑（不是链接问题）。\n"
+                    "① 浏览器能正常看、这里却被拦，通常是浏览器已登录：在设置里导入 YouTube cookies；\n"
+                    "② 或换一个代理节点（当前 {p}；Clash Verge 默认 127.0.0.1:7897，v2rayN 默认 10808）；\n"
+                    "③ 代理地址直接写 127.0.0.1:端口，程序会自动补 http://。").replace(
+                        "{p}", str(self.cfg.get("proxy")))
         if "Private video" in s or "video is private" in s.lower():
             return "这是私享视频，需要账号权限。"
         if "members-only" in s or "Join this channel" in s:
@@ -1351,8 +1546,11 @@ class App(tk.Tk):
         for f in info.get("formats") or []:
             vcodec = f.get("vcodec") or "none"
             acodec = f.get("acodec") or "none"
-            # 只要 DASH 分离流或可播放的合并流，跳过 storyboard
-            if f.get("ext") in ("mhtml", "jpg", "png"):
+            # 只要 DASH/HLS 分离流或可播放的合并流，跳过 storyboard
+            if format_is_storyboard(f):
+                continue
+            if format_is_audio_only(f):
+                auds.append(f)
                 continue
             if vcodec == "none" and acodec == "none":
                 # 编码信息未知的直链格式（如部分 HTML5/通用解析）仍是可下载成品，
@@ -1360,27 +1558,40 @@ class App(tk.Tk):
                 if f.get("format_id") or f.get("url"):
                     vids.append(f)
                 continue
-            (auds if vcodec == "none" else vids).append(f)
+            vids.append(f)
 
-        vids.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        vids.sort(key=lambda f: (format_tier(f), f.get("tbr") or 0), reverse=True)
         auds.sort(key=lambda f: (f.get("abr") or f.get("tbr") or 0), reverse=True)
 
         def fmt_size(f):
             size = f.get("filesize") or f.get("filesize_approx")
             return f"{size/1048576:.1f} MB" if size else "—"
 
+        def fmt_ext(f):
+            ext = f.get("ext") or ""
+            proto = str(f.get("protocol") or "")
+            if proto.startswith("m3u8"):
+                return f"{ext}·HLS"
+            return ext
+
+        def fmt_fps(f):
+            fps = f.get("fps")
+            if not fps:
+                return ""
+            try:
+                return int(fps) if float(fps).is_integer() else round(float(fps), 1)
+            except (TypeError, ValueError):
+                return fps
+
         for f in vids:
-            h = f.get("height")
-            res = f"{h}p" if h else (f.get("resolution") or "视频")
-            if f.get("fps") and f.get("fps") > 30:
-                res += f"{int(f['fps'])}"
             self.fmt_tree.insert("", "end", values=(
-                f.get("format_id", ""), f.get("ext", ""), res,
-                f.get("fps") or "", (f.get("vcodec") or "")[:12], fmt_size(f)))
+                f.get("format_id", ""), fmt_ext(f),
+                format_resolution_label(f), fmt_fps(f),
+                (f.get("vcodec") or "")[:14], fmt_size(f)))
         for f in auds:
             self.fmt_tree.insert("", "end", values=(
-                f.get("format_id", ""), f.get("ext", ""), "纯音频",
-                "", (f.get("acodec") or "")[:12], fmt_size(f)))
+                f.get("format_id", ""), fmt_ext(f), "纯音频",
+                "", (f.get("acodec") or "未知")[:14], fmt_size(f)))
 
         self.btn_download.configure(state="normal")
         self.status_var.set("解析完成")
@@ -1502,11 +1713,17 @@ class App(tk.Tk):
             return
         vcodec = fmt.get("vcodec") or "none"
         acodec = fmt.get("acodec") or "none"
-        if vcodec == "none" and acodec != "none":
+        is_hls = str(fmt.get("protocol") or "").startswith("m3u8")
+        if format_is_audio_only(fmt):
             selector = fid
         elif vcodec != "none" and acodec == "none":
-            # 纯视频流配最佳 AAC 音轨，再合并成 mp4
-            selector = f"{fid}+ba[acodec^=mp4a]/{fid}+ba/{fid}"
+            # 纯视频流配最佳音轨，再合并成 mp4；HLS 优先配 HLS 音轨，
+            # 这样整条任务都走 yt-dlp 原生分片并发下载，速度更快。
+            if is_hls:
+                selector = (f"{fid}+ba[protocol=m3u8_native]/"
+                            f"{fid}+ba[acodec^=mp4a]/{fid}+ba/{fid}")
+            else:
+                selector = f"{fid}+ba[acodec^=mp4a]/{fid}+ba/{fid}"
         else:
             selector = fid
         self._start_download(fmt=selector, selected_format=fmt)
@@ -1570,7 +1787,39 @@ class App(tk.Tk):
 
         threading.Thread(target=self._download_worker, args=(job,), daemon=True).start()
 
-    def _quality_format(self):
+    def _youtube_prefer_hls(self, url, fmt=None, selected_format=None):
+        """是否走 YouTube HLS 原生并发下载。
+
+        实测 2160P/1440P/1080P 的 HLS 分片用 yt-dlp 原生 16 并发可达
+        10-16 MiB/s；而全局套 aria2c 会把 HLS 分片退化成 3-4 MiB/s。
+        低分辨率（360P 等）HLS 分片过小反而慢，继续用 aria2c 16 连接。
+        双击单下时严格按所选格式自身的协议决定。
+        """
+        if site(url) != "youtube":
+            return False
+        if selected_format:
+            return str(selected_format.get("protocol") or "").startswith("m3u8")
+        info = (self.current_info or {}).get("info") or {}
+        fmts = info.get("formats") or []
+        hls_videos = [f for f in fmts
+                      if str(f.get("protocol") or "").startswith("m3u8")
+                      and not format_is_storyboard(f) and not format_is_audio_only(f)]
+        if not hls_videos:
+            return False
+        hls_tiers = {format_tier(f) for f in hls_videos if format_tier(f) > 0}
+        q = (self.quality_var.get() or "").strip()
+        if q == "最佳" or not q.isdigit():
+            max_tier = max((format_tier(f) for f in fmts
+                            if not format_is_storyboard(f)
+                            and not format_is_audio_only(f)), default=0)
+            return max_tier >= 1080 and max_tier in hls_tiers
+        try:
+            req = int(q)
+        except (TypeError, ValueError):
+            return False
+        return req >= 1080 and req in hls_tiers
+
+    def _quality_format(self, use_hls=False):
         """返回 ( -f 参数, -S 排序参数 or None )。
 
         分辨率优先，编码只做同一分辨率下的次级偏好：
@@ -1579,6 +1828,13 @@ class App(tk.Tk):
         导致用户选了 1440 实际只下到 1080。
         """
         q = self.quality_var.get()
+        if use_hls:
+            # HLS：视频流与音频流都优先走 m3u8_native，配合原生分片并发最快。
+            hls_fmt = ("bv*+ba[protocol=m3u8_native]/"
+                       "bv*+ba[acodec^=mp4a]/bv*+ba/b")
+            if q == "最佳":
+                return hls_fmt, "res,proto:m3u8_native,codec:avc1"
+            return hls_fmt, f"res:{q},proto:m3u8_native,codec:avc1"
         if q == "最佳":
             # 真正的最佳，不设上限；音轨仍优先 AAC（mp4 里 opus 老播放器不认）
             return "bv*+ba[acodec^=mp4a]/bv*+ba/b", None
@@ -1612,21 +1868,33 @@ class App(tk.Tk):
         formats = info.get("formats") or []
         avail = {str(f.get("format_id") or "") for f in formats}
         ids = []
+
+        def best_audio(video_fmt, want_hls):
+            auds = [f for f in formats
+                    if not format_is_storyboard(f) and format_is_audio_only(f)]
+            if not auds:
+                return None
+            if want_hls:
+                hls = [f for f in auds
+                       if str(f.get("protocol") or "").startswith("m3u8")]
+                if hls:
+                    return max(hls, key=lambda f: (f.get("source_preference") or 0,
+                                                   f.get("abr") or 0,
+                                                   f.get("tbr") or 0))
+            mp4a = [f for f in auds if str(f.get("acodec") or "").startswith("mp4a")]
+            return max(mp4a or auds,
+                       key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0))
+
         sel = job.selected_format
         if sel:
             fid = str(sel.get("format_id") or "")
             if fid:
                 ids.append(fid)
-            if (sel.get("vcodec") or "none") != "none" and (sel.get("acodec") or "none") == "none":
-                auds = [f for f in formats
-                        if (f.get("vcodec") or "none") == "none"
-                        and (f.get("acodec") or "none") != "none"]
-                if auds:
-                    mp4a = [f for f in auds if str(f.get("acodec")).startswith("mp4a")]
-                    best_a = max(mp4a or auds,
-                                 key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0))
-                    if best_a.get("format_id"):
-                        ids.append(str(best_a.get("format_id")))
+            if not format_is_audio_only(sel) and (sel.get("acodec") or "none") == "none":
+                want_hls = str(sel.get("protocol") or "").startswith("m3u8")
+                best_a = best_audio(sel, want_hls)
+                if best_a and best_a.get("format_id"):
+                    ids.append(str(best_a.get("format_id")))
         elif job.fmt:
             m = re.match(r"^\s*([0-9A-Za-z_.-]+(?:\+[0-9A-Za-z_.-]+)*)", str(job.fmt))
             if m:
@@ -1636,31 +1904,33 @@ class App(tk.Tk):
         if not ids:
             q = (self.quality_var.get() or "").strip()
             limit = 10 ** 6 if (q == "最佳" or not q.isdigit()) else int(q)
-            vids = []
-            for f in formats:
-                if (f.get("vcodec") or "none") == "none":
-                    continue
-                try:
-                    h = int(f.get("height") or 0)
-                except (TypeError, ValueError):
-                    h = 0
-                if 0 < h <= limit:
-                    vids.append(f)
+            prefer_hls = self._youtube_prefer_hls(job.url, job.fmt, job.selected_format)
+
+            def pick_videos(only_hls):
+                out = []
+                for f in formats:
+                    if format_is_storyboard(f) or format_is_audio_only(f):
+                        continue
+                    t = format_tier(f)
+                    if not (0 < t <= limit):
+                        continue
+                    if only_hls and not str(f.get("protocol") or "").startswith("m3u8"):
+                        continue
+                    out.append(f)
+                return out
+
+            vids = pick_videos(prefer_hls) if prefer_hls else pick_videos(False)
+            if not vids and prefer_hls:
+                vids = pick_videos(False)
             if vids:
-                best_v = max(vids, key=lambda f: (int(f.get("height") or 0),
-                                                  f.get("tbr") or 0))
+                best_v = max(vids, key=lambda f: (format_tier(f), f.get("tbr") or 0))
                 if best_v.get("format_id"):
                     ids.append(str(best_v.get("format_id")))
                 if (best_v.get("acodec") or "none") == "none":
-                    auds = [f for f in formats
-                            if (f.get("vcodec") or "none") == "none"
-                            and (f.get("acodec") or "none") != "none"]
-                    if auds:
-                        mp4a = [f for f in auds if str(f.get("acodec")).startswith("mp4a")]
-                        best_a = max(mp4a or auds,
-                                     key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0))
-                        if best_a.get("format_id"):
-                            ids.append(str(best_a.get("format_id")))
+                    want_hls = str(best_v.get("protocol") or "").startswith("m3u8")
+                    best_a = best_audio(best_v, want_hls)
+                    if best_a and best_a.get("format_id"):
+                        ids.append(str(best_a.get("format_id")))
         return [i for i in ids if i]
 
     def _new_tracker(self, job):
@@ -1758,7 +2028,8 @@ class App(tk.Tk):
             except Exception:
                 info_path = None
         used_info = bool(info_path)
-        state = {"errors": "", "existing": None, "use_native": False}
+        state = {"errors": "", "existing": None, "use_native": False,
+                 "aria_conns": None, "aria_retried": False}
         tracker = [self._new_tracker(job)]
 
         def is_aria_error(errs):
@@ -1769,6 +2040,8 @@ class App(tk.Tk):
         def make_args(**kw):
             force_unique = kw.pop("force_unique", False)
             kw.setdefault("fmt", job.fmt)
+            kw.setdefault("selected_format", job.selected_format)
+            kw.setdefault("aria_conns", state["aria_conns"])
             if state["use_native"]:
                 kw["native"] = True
             if force_unique:
@@ -1804,8 +2077,6 @@ class App(tk.Tk):
                         return "cancelled"
                     self.post(lambda: self._on_job_resumed(job))
                     continue
-                if st == "failed" and is_aria_error(state["errors"]):
-                    state["use_native"] = True
                 return st
 
         try:
@@ -1815,25 +2086,37 @@ class App(tk.Tk):
             st = "cancelled" if job.cancel_event.is_set() else stage(
                 **({"info_json": info_path} if info_path else {}))
 
-            if st == "failed" and info_path and not job.cancel_event.is_set():
-                if state["use_native"]:
-                    # aria2c 失败（多连接被代理/服务器掐断、残留控制文件等）：
-                    # 不再和 aria2c 纠缠，清理本次临时文件后直接用内置下载器重下。
-                    self.post(lambda: self.show_banner(
-                        "aria2c 下载中断，正在改用内置下载器重新下载…", "info"))
-                    st = stage(info_json=info_path, reset=True, clear_tmp=True,
-                               native=True, restart=True)
-                else:
-                    # 其他错误（如直链临时 403/超时）：先用同一解析结果断点续传重试一次，
-                    # 不要马上重新解析（重新解析可能拿到残缺的 1080P 格式列表）。
+            # 用同一解析结果做恢复尝试，避免重新解析拿到残缺格式列表：
+            # - aria2c 多连接被代理/服务器中断：先降到 8 连接，保留 .part/.aria2
+            #   让 aria2c 断点续传，不丢弃已经下好的大部分数据；
+            # - aria2c 8 连接仍失败：才清理临时文件改用单线程内置下载器重下；
+            # - 非 aria 错误（直链临时 403/超时）：原参数断点续传重试一次。
+            retried_non_aria = False
+            while st == "failed" and info_path and not job.cancel_event.is_set():
+                errs = state["errors"]
+                if is_aria_error(errs):
+                    if not state["aria_retried"]:
+                        state["aria_retried"] = True
+                        state["aria_conns"] = 8
+                        self.post(lambda: self.show_banner(
+                            "aria2c 多连接被中断，正在降到 8 连接断点续传…", "info"))
+                        st = stage(info_json=info_path, reset=True)
+                        continue
+                    if not state["use_native"]:
+                        state["use_native"] = True
+                        self.post(lambda: self.show_banner(
+                            "aria2c 下载中断，正在改用内置下载器重新下载…", "info"))
+                        st = stage(info_json=info_path, reset=True, clear_tmp=True,
+                                   native=True, restart=True)
+                        continue
+                    break
+                if not retried_non_aria and not state["use_native"]:
+                    retried_non_aria = True
                     self.post(lambda: self.show_banner(
                         "下载连接中断，正在用同一解析结果断点续传重试…", "info"))
                     st = stage(info_json=info_path)
-                    if st == "failed" and state["use_native"] and not job.cancel_event.is_set():
-                        self.post(lambda: self.show_banner(
-                            "aria2c 仍然失败，正在改用内置下载器重新下载…", "info"))
-                        st = stage(info_json=info_path, reset=True, clear_tmp=True,
-                                   native=True, restart=True)
+                    continue
+                break
 
             # 同一解析结果重试后仍失败（比如直链过期）：重新解析一次再下
             if st == "failed" and used_info and not job.cancel_event.is_set():
@@ -1845,9 +2128,8 @@ class App(tk.Tk):
                     k in state["errors"] for k in
                     ("Sign in to confirm", "not a bot", "HTTP Error 429")):
                 self.post(lambda: self.show_banner("第一次被 YouTube 拦了，正在换线路重试…", "info"))
-                # 保持能拿到 1440P/4K 的客户端顺序（visionos 在前），不要换成
-                # 只给 1080P 的 web_embedded，否则会静默降级
-                st = stage(client="tv_downgraded,visionos,web_embedded,web_safari,web",
+                # 重试时仍优先 tv_samsung 高分辨率客户端，其余仅作兜底
+                st = stage(client="tv_samsung,visionos,tv_downgraded,web_embedded,web_safari,web",
                            reset=True, clear_tmp=True)
 
             # 注意：这里不再有「格式列表残缺就换保底格式下低分辨率」的分支。
@@ -1971,20 +2253,21 @@ class App(tk.Tk):
         q = self.quality_var.get()
         limit = 10 ** 6 if q == "最佳" or not q.isdigit() else int(q)
         vids = [f for f in fmts
-                if (f.get("vcodec") or "none") != "none" and (f.get("height") or 0) <= limit]
+                if not format_is_storyboard(f) and not format_is_audio_only(f)
+                and 0 < format_tier(f) <= limit]
         auds = [f for f in fmts
-                if (f.get("vcodec") or "none") == "none" and (f.get("acodec") or "none") != "none"]
+                if not format_is_storyboard(f) and format_is_audio_only(f)]
         total = 0
         if vids:
-            best_v = max(vids, key=lambda f: (f.get("height") or 0, fsize(f)))
+            best_v = max(vids, key=lambda f: (format_tier(f), fsize(f)))
             total += fsize(best_v)
             if auds:
                 total += fsize(max(auds, key=fsize))
         return total or None
 
     def _build_download_args(self, url, outdir, client=None, with_subs=True, fmt=None,
-                             unique=False, native=False, info_json=None, restart=False,
-                             out_tpl=None):
+                             selected_format=None, unique=False, native=False,
+                             info_json=None, restart=False, out_tpl=None, aria_conns=None):
         args = self._base_args(url, client=client)
         args += [
             # —— 抗中断：v2rayN 这类代理容易中途断流，这几项是主要防线 ——
@@ -1998,14 +2281,19 @@ class App(tk.Tk):
         # 无法安全续传，必须从头下（外层会先清掉本次产生的临时文件）。
         args += ["--no-continue"] if restart else ["--continue"]
         # —— 下载器选择 ——
-        # YouTube 对单条 HTTP 连接有强限速。内置下载器只能单连接，
-        # 实测 0.5 MiB/s；换成 aria2c 多连接后 3.0 MiB/s（约 6 倍）。
-        # aria2c 找不到时退回内置下载器（分块 + 单线程）。
+        # YouTube 1440P/2160P/1080P 优先走 HLS 原生分片并发（16 并发实测可达
+        # 10-16 MiB/s）；若全局套 aria2c，HLS 分片反而退化成 3-4 MiB/s。
+        # 非 HLS/DASH 直链用 aria2c 16 连接（单连接限速下比 8 连接快约 3 倍）。
+        # aria2c 找不到时退回内置下载器。
+        use_hls = self._youtube_prefer_hls(url, fmt, selected_format)
         aria = find_aria2c()
         ca = (aria.parent / "cacert.pem") if aria else None
-        if aria and aria.is_file() and not native:
+        if use_hls:
+            args += ["--concurrent-fragments", "16"]
+        elif aria and aria.is_file() and not native:
             # 按 Motrix 思路：文件大小 + 文件系统决定连接数/分片/缓存/预分配
-            dargs = aria2_transfer_args(self._size_estimate(), outdir)
+            dargs = aria2_transfer_args(self._size_estimate(), outdir,
+                                        max_conns=aria_conns)
             if ca and ca.is_file():
                 # 正斜杠 + 引号：路径里有空格（如 D:\InvoVault for windows）时，
                 # 不加引号会被 shlex 拆成两段，aria2c 直接退出。
@@ -2019,7 +2307,7 @@ class App(tk.Tk):
             args += ["--http-chunk-size", "10M", "--concurrent-fragments", "1"]
         # 格式选择：分辨率优先，编码只做同分辨率内的次级偏好
         # fmt 参数用于限流兜底重试（传死格式，不走排序）
-        q_fmt, q_sort = self._quality_format()
+        q_fmt, q_sort = self._quality_format(use_hls=use_hls)
         if fmt:
             q_fmt, q_sort = fmt, None
         args += ["-f", q_fmt]
@@ -2087,12 +2375,9 @@ class App(tk.Tk):
         - 「最佳」：按解析到的最好值校验，防止下载阶段重新解析退化成低分辨率。
         """
         if selected_format:
-            if (selected_format.get("vcodec") or "none") == "none":
+            if format_is_audio_only(selected_format):
                 return 0
-            try:
-                return int(selected_format.get("height") or 0)
-            except (TypeError, ValueError):
-                return 0
+            return format_tier(selected_format) or int(selected_format.get("height") or 0)
         q = (getattr(self, "quality_var", None).get() if hasattr(self, "quality_var") else "") or ""
         cur = self.current_info or {}
         avail = self._max_video_height(cur.get("info") or {})
@@ -2666,7 +2951,7 @@ class App(tk.Tk):
 
         def ok():
             self.cfg["ffmpeg_dir"] = ffmpeg_dir_from_setting(ff.get())
-            self.cfg["proxy"] = px.get().strip()
+            self.cfg["proxy"] = normalize_proxy(px.get())
             self.cfg["use_proxy"] = up.get()
             self.cfg["use_proxy_bilibili"] = upb.get()
             self.cfg["cookies_file"] = ck.get().strip()

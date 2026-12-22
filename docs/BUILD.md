@@ -5,20 +5,20 @@
 - Python 3.11+（带 Tkinter；yt-dlp 2026.12.12 要求 Python 3.11+）
 - 源码运行可使用仓库自带的 `vendor/yt_dlp` 与 `vendor/yt_dlp_ejs`。
 - 打包版由 PyInstaller 收集 pip 安装的 `yt-dlp[default]`（包含 `yt-dlp-ejs`）；三平台发布包都必须内置 Deno。
-- 当前版本：`1.2.1`；Deno 版本：`v2.9.9`。
+- 当前版本：`1.2.2`；Deno 版本：`v2.9.9`。
 
 ## GitHub Actions 发布（推荐）
 
 统一流水线位于 `.github/workflows/release.yml`，触发方式：
 
-- 推送 `v*` 标签（如 `v1.2.1`）；
+- 推送 `v*` 标签（如 `v1.2.2`）；
 - 或在 Actions 页面手动运行 `Release Plume (Windows / macOS / Linux)`，输入已存在的 tag。
 
 流水线包含四个 job：
 
-1. `build-windows`（`windows-latest`）：下载 gyan.dev ffmpeg 与 Deno Windows 版，PyInstaller 打包，冒烟测试 `Plume.exe --ytdlp --version` 与内置 Deno，产出 `plume-1.2.1-windows.zip`。
-2. `build-macos`（`macos-15-intel`）：安装 python.org 带 Tk 的 Python 3.12，运行 `build_mac.command`，冒烟测试 `--ytdlp --version` 与内置 Deno/ffmpeg，用 `ditto` 打包 `plume-1.2.1-macos-x64.zip`。
-3. `build-linux`（`ubuntu-22.04`）：通过 deadsnakes PPA 安装带 Tk 的 Python 3.12 与 `libpython3.12`（yt-dlp 2026.12.12 要求 Python 3.11+，PyInstaller 需要共享库），运行 `build_linux_deb.sh`，解包检查 `.deb` 并冒烟测试 `--ytdlp --version` 与内置 Deno，产出 `plume_1.2.1_amd64.deb`。
+1. `build-windows`（`windows-latest`）：下载 gyan.dev ffmpeg 与 Deno Windows 版，PyInstaller 打包，冒烟测试 `Plume.exe --ytdlp --version` 与内置 Deno，产出 `plume-1.2.2-windows.zip`。
+2. `build-macos`（`macos-15-intel`）：安装 python.org 带 Tk 的 Python 3.12，运行 `build_mac.command`，冒烟测试 `--ytdlp --version` 与内置 Deno/ffmpeg，用 `ditto` 打包 `plume-1.2.2-macos-x64.zip`。
+3. `build-linux`（`ubuntu-22.04`）：通过 deadsnakes PPA 安装带 Tk 的 Python 3.12 与 `libpython3.12`（yt-dlp 2026.12.12 要求 Python 3.11+，PyInstaller 需要共享库），运行 `build_linux_deb.sh`，解包检查 `.deb` 并冒烟测试 `--ytdlp --version` 与内置 Deno，产出 `plume_1.2.2_amd64.deb`。
 4. `release`：下载三平台 artifact，生成 `SHA256SUMS.txt`，用 `softprops/action-gh-release` 附加到同一个 Release。
 
 `.github/workflows/build-windows.yml` 仅用于 CI / 手动验证 Windows 构建，不再监听标签，也不创建 Release。
@@ -90,13 +90,13 @@ py -m PyInstaller --noconfirm --clean --windowed --name Plume --icon AppIcon.ico
 ### 发布压缩包
 
 ```bash
-ditto -c -k --keepParent "dist/Plume.app" "dist/plume-1.2.1-macos-x64.zip"
+ditto -c -k --keepParent "dist/Plume.app" "dist/plume-1.2.2-macos-x64.zip"
 ```
 
 说明：
 
 - 当前官方发布只提供 Intel x86_64（`macos-15-intel` 构建），Apple Silicon 走 Rosetta 2。
-- 旧版 `.pkg` 流程已不再用于 1.2.1 发布；仓库不包含签名证书，如需 pkg 请自行用 `pkgbuild` / `productbuild` 制作并禁用 bundle relocation。
+- 旧版 `.pkg` 流程已不再用于 1.2.2 发布；仓库不包含签名证书，如需 pkg 请自行用 `pkgbuild` / `productbuild` 制作并禁用 bundle relocation。
 - `vendor/aria2c` 是 macOS x86_64 二进制。
 
 ## Linux
@@ -127,16 +127,16 @@ python3 downloader_gui.py
    - `/usr/share/applications/plume.desktop`：桌面菜单项；
    - `/usr/share/icons/hicolor/512x512/apps/plume.png`：Plume 图标；
    - `/usr/share/doc/plume/`：LICENSE、CHANGELOG、THIRD_PARTY_NOTICES。
-6. 用 `dpkg-deb --root-owner-group --build` 生成 `dist/plume_1.2.1_amd64.deb`。
+6. 用 `dpkg-deb --root-owner-group --build` 生成 `dist/plume_1.2.2_amd64.deb`。
 
 依赖声明：`ffmpeg`、`aria2`、`xdg-utils` 及常见 X11/Tk 运行库（`libx11-6`、`libxext6`、`libxft2`、`libxrender1`、`libxss1`、`libxi6`、`libfontconfig1`、`libfreetype6`）。Linux 包不内置 ffmpeg/aria2c，使用系统包。
 
 ### 本地验证
 
 ```bash
-dpkg-deb -I dist/plume_1.2.1_amd64.deb
+dpkg-deb -I dist/plume_1.2.2_amd64.deb
 rm -rf /tmp/plume-deb && mkdir -p /tmp/plume-deb
-dpkg-deb -x dist/plume_1.2.1_amd64.deb /tmp/plume-deb
+dpkg-deb -x dist/plume_1.2.2_amd64.deb /tmp/plume-deb
 /tmp/plume-deb/opt/plume/Plume --ytdlp --version
 find /tmp/plume-deb/opt/plume -type f -name deno -exec {} --version \;
 ```
@@ -153,9 +153,9 @@ find /tmp/plume-deb/opt/plume -type f -name deno -exec {} --version \;
 - [ ] Linux `Plume --ytdlp --version` 正常，包内含 `deno`，`.deb` 可解包且依赖声明正确
 - [ ] 不把 `config.json`、cookies、日志、`dist/`、`build/`、`pkgroot/`、`.build-*venv/` 提交进仓库
 - [ ] Release 附件包含：
-  - `plume-1.2.1-windows.zip`
-  - `plume-1.2.1-macos-x64.zip`
-  - `plume_1.2.1_amd64.deb`
+  - `plume-1.2.2-windows.zip`
+  - `plume-1.2.2-macos-x64.zip`
+  - `plume_1.2.2_amd64.deb`
   - `SHA256SUMS.txt`
 - [ ] 更新 README / CHANGELOG 中的版本号与下载链接
 - [ ] 配置目录 / bundle id 保持 `VideoDownloader` / `com.agatha.videodownloader`
